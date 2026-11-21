@@ -1,218 +1,292 @@
-from datetime import datetime, timezone
+from datetime import timedelta
 
-from usage_tracker.models import AppSnapshot, ClaudeUsage, CodexUsage, CursorUsage
+from tests.helpers import NOW, claude, claude_error, codex, codex_error
+from usage_tracker.models import StatusLevel, Thresholds
 from usage_tracker.popover import (
-    build_detail_lines,
     build_detail_text,
-    claude_section_title,
-    claude_summary_label,
-    codex_section_title,
-    codex_summary_label,
-    cursor_section_title,
-    cursor_summary_label,
-    format_codex_five_hour_reset_line,
-    format_codex_weekly_reset_line,
-    format_cursor_billing_reset_line,
+    build_menu_lines,
     format_duration,
-    format_local_date,
     format_local_time,
-    format_metric_line,
-    metric_line_content,
-    metric_line_is,
+    format_reset,
+    menubar_entries,
+    menubar_fallback_title,
+    menubar_tooltip,
     progress_bar,
     progress_bar_parts,
-    reset_end_time,
 )
+from usage_tracker.state import StateStore
+
+T = Thresholds(80, 90)
+
+
+def store_with(**results):
+    store = StateStore()
+    for service, usage in results.items():
+        store.update(service, usage)
+    return store
+
+
+def texts(store, now=NOW, refreshing=False):
+    return [line.text for line in build_menu_lines(store, now, T, 60, refreshing)]
 
 
 def test_format_duration():
     assert format_duration(3661) == "1시간 1분"
-
-
-def test_progress_bar():
-    assert progress_bar(50, width=4) == "██▒▒"
+    assert format_duration(4 * 86400 + 8 * 3600) == "4일 8시간"
+    assert format_duration(30) == "1분 미만"
 
 
 def test_progress_bar():
     assert progress_bar(50, width=4) == "██▒▒"
     filled, empty = progress_bar_parts(50, width=4)
     assert filled + empty == progress_bar(50, width=4)
+    assert progress_bar(150, width=4) == "████"
 
 
-def test_metric_line_content_matches_format_metric_line():
-    plain = format_metric_line("API", 12)
-    content = metric_line_content("API", 12)
-    assert content["plain"] == plain
-    assert content["filled"] + content["empty"] == progress_bar(12)
+def test_reset_countdown_uses_current_time_not_fetch_time():
+    reset = NOW + timedelta(hours=3)
+    assert format_reset(reset, NOW).startswith("3시간 후 리셋")
+    later = NOW + timedelta(hours=1, minutes=30)
+    assert format_reset(reset, later).startswith("1시간 30분 후 리셋")
+    assert format_local_time(reset) in format_reset(reset, later)
+    assert "리셋됨" in format_reset(reset, NOW + timedelta(hours=4))
+    assert format_reset(None, NOW) == "리셋 시각 정보 없음"
 
 
-def test_format_metric_line():
-    line = format_metric_line("5시간", 76)
-    assert "76%" in line
-    assert "24% 남음" in line
-    assert "█" in line
-    assert metric_line_is(line)
+def test_menu_order_is_claude_then_codex_without_cursor():
+    store = store_with(codex=codex(plan_type="team"), claude=claude())
+    lines = texts(store)
+    headers = [line.text for line in build_menu_lines(store, NOW, T, 60) if line.kind == "header"]
+    assert headers == ["Claude", "Codex Team"]
+    joined = "\n".join(lines)
+    assert "Cursor" not in joined
 
 
-def test_metric_line_is_with_zero_filled_blocks():
-    line = format_metric_line("5시간", 1)
-    assert "█" not in line
-    assert "▒" in line
-    assert metric_line_is(line)
+def test_menu_shows_each_metric_once_with_used_remaining_and_reset():
+    store = store_with(claude=claude(24, 41), codex=codex(52, 10))
+    lines = build_menu_lines(store, NOW, T, 60)
+    metrics = [l for l in lines if l.kind == "metric"]
+    assert len(metrics) == 4  # 서비스 2 × (5시간, 주간) — 요약/상세 중복 없음
+    claude_five = metrics[0].text
+    assert "5시간" in claude_five and "24% 사용" in claude_five and "76% 남음" in claude_five
+    assert "█" in claude_five
+    resets = [l.text for l in lines if l.kind == "reset"]
+    assert len(resets) == 4
+    assert "2시간 후 리셋" in resets[0]
 
 
-def test_summary_labels():
-    snapshot = AppSnapshot(
-        cursor=CursorUsage(
-            38,
-            12,
-            datetime(2026, 5, 2, tzinfo=timezone.utc),
-            datetime.now(timezone.utc),
-            membership_type="pro_plus",
-        ),
-        codex=CodexUsage(52, 12000, 41, 345600, datetime.now(timezone.utc), plan_type="team"),
-        claude=ClaudeUsage(24, 12000, 17, 345600, datetime.now(timezone.utc)),
+def test_metric_levels_follow_configured_thresholds():
+    store = store_with(claude=claude(85, 95))
+    metrics = [l for l in build_menu_lines(store, NOW, T, 60) if l.kind == "metric"]
+    assert [m.level for m in metrics] == [StatusLevel.YELLOW, StatusLevel.RED]
+    metrics = [l for l in build_menu_lines(store, NOW, Thresholds(50, 99), 60) if l.kind == "metric"]
+    assert [m.level for m in metrics] == [StatusLevel.YELLOW, StatusLevel.YELLOW]
+
+
+def test_missing_limit_data_is_not_shown_as_zero_percent():
+    store = store_with(codex=codex(40, None))
+    joined = "\n".join(texts(store))
+    assert "한도 데이터 없음" in joined
+    assert "\u20070% 사용" not in joined and " 0% 사용" not in joined
+    metrics = [l for l in build_menu_lines(store, NOW, T, 60) if l.kind == "metric"]
+    assert [m.percent for m in metrics] == [40]
+
+
+def test_first_failure_shows_message_not_zero():
+    store = store_with(claude=claude_error("로그인 필요: 터미널에서 `claude login` 실행"))
+    lines = texts(store)
+    joined = "\n".join(lines)
+    assert "Claude  ·  조회 실패" in lines
+    assert "claude login" in joined
+    assert "0%" not in joined.split("Codex")[0]
+
+
+def test_failure_after_success_keeps_values_and_last_success_time():
+    store = store_with(codex=codex(52, 41, at=NOW))
+    later = NOW + timedelta(minutes=3)
+    store.update("codex", codex_error(at=later))
+    lines = build_menu_lines(store, later, T, 60)
+    joined = "\n".join(l.text for l in lines)
+    assert "Codex  ·  조회 실패 · 이전 값" in joined
+    assert "52% 사용" in joined
+    assert "시간 초과" in joined
+    assert f"마지막 정상 조회 {format_local_time(NOW)} (3분 전)" in joined
+    assert all(l.dimmed for l in lines if l.kind == "metric" and l.service == "codex")
+
+
+def test_stale_values_are_marked():
+    store = store_with(claude=claude(at=NOW))
+    later = NOW + timedelta(minutes=10)
+    joined = "\n".join(texts(store, later))
+    assert "Claude  ·  오래된 값" in joined
+    assert "마지막 정상 조회" in joined
+
+
+def test_weekly_limit_first_is_highlighted():
+    store = store_with(claude=claude(20, 85))
+    alerts = [l for l in build_menu_lines(store, NOW, T, 60) if l.kind == "alert"]
+    assert [a.text for a in alerts] == ["⚠ 주간 한도가 먼저 소진될 수 있습니다"]
+
+
+def test_exhausted_limit_is_highlighted_with_reset():
+    store = store_with(codex=codex(30, 100))
+    alerts = [l for l in build_menu_lines(store, NOW, T, 60) if l.kind == "alert"]
+    assert len(alerts) == 1
+    assert alerts[0].text.startswith("⛔ 주간 한도 소진 — 5일 후 리셋")
+    assert alerts[0].level == StatusLevel.RED
+
+
+def test_footer_shows_refreshing_state():
+    store = store_with(claude=claude())
+    assert texts(store, refreshing=True)[-1].startswith("새로고침 중…")
+    store.update_all({}, at=NOW)
+    assert texts(store)[-1] == f"확인 {format_local_time(NOW)} · 1분마다 자동 갱신"
+
+
+def test_menubar_shows_both_services_in_order_even_on_failure():
+    store = store_with(codex=codex_error(), claude=claude(24, 41))
+    entries = menubar_entries(store, NOW, T)
+    assert [(e.service, e.text) for e in entries] == [("claude", "41%"), ("codex", "⚠")]
+    assert menubar_fallback_title(entries) == "Cl 41%  Co ⚠"
+
+
+def test_menubar_uses_higher_of_five_hour_and_weekly():
+    store = store_with(claude=claude(10, 92), codex=codex(85, 20))
+    entries = menubar_entries(store, NOW, T)
+    assert [e.text for e in entries] == ["92%", "85%"]
+    assert [e.level for e in entries] == [StatusLevel.RED, StatusLevel.YELLOW]
+    assert not any(e.dimmed for e in entries)
+
+
+def test_menubar_dims_error_and_stale_values():
+    store = store_with(claude=claude(at=NOW), codex=codex(at=NOW))
+    store.update("codex", codex_error(at=NOW + timedelta(minutes=1)))
+    entries = menubar_entries(store, NOW + timedelta(minutes=1), T)
+    assert [(e.text, e.dimmed) for e in entries] == [("24%", False), ("52%", True)]
+    entries = menubar_entries(store, NOW + timedelta(minutes=30), T)
+    assert entries[0].dimmed
+
+
+def test_menubar_loading_state():
+    entries = menubar_entries(StateStore(), NOW, T)
+    assert [e.text for e in entries] == ["…", "…"]
+
+
+def test_tooltip_explains_services_and_meaning():
+    store = store_with(claude=claude(24, 41), codex=codex_error())
+    tip = menubar_tooltip(store, NOW, refreshing=True)
+    assert "Claude: 5시간 24% 사용(76% 남음), 주간 41% 사용(59% 남음)" in tip
+    assert "Codex: 조회 실패" in tip
+    assert "더 높은 사용률" in tip
+    assert "새로고침 중" in tip
+
+
+def test_build_detail_text_smoke():
+    text = build_detail_text(store_with(claude=claude(), codex=codex()), NOW, T)
+    assert text.index("Claude") < text.index("Codex")
+
+
+def test_expired_window_shows_waiting_not_old_value():
+    """재현: 5시간 100%(리셋 +1시간) 후 +2시간에 조회 실패 → 예전엔 '100%'와 '⛔ 소진'이 남음."""
+    store = store_with(codex=codex(100, 30, five_reset=NOW + timedelta(hours=1)))
+    later = NOW + timedelta(hours=2)
+    store.update("codex", codex_error(at=later))
+    lines = build_menu_lines(store, later, T, 60)
+    joined = "\n".join(l.text for l in lines)
+    assert "5시간   리셋됨 · 새 값 대기" in joined
+    assert "⛔" not in joined
+    assert not any(l.kind == "metric" and l.percent == 100 for l in lines)
+    entry = menubar_entries(store, later, T)[1]
+    assert entry.text == "30%"  # 집계에서 리셋된 창 제외
+    assert entry.level == StatusLevel.GREEN
+    assert "5시간 리셋됨(새 값 대기)" in menubar_tooltip(store, later)
+
+
+def test_expired_while_ok_is_also_excluded():
+    store = store_with(claude=claude(100, 100, five_reset=NOW + timedelta(minutes=5),
+                                     week_reset=NOW + timedelta(minutes=10)))
+    later = NOW + timedelta(minutes=11)
+    assert [e.text for e in menubar_entries(store, later, T)][0] == "—"
+
+
+def test_exhausted_menubar_shows_countdown():
+    store = store_with(
+        claude=claude(100, 40, five_reset=NOW + timedelta(hours=1, minutes=20)),
+        codex=codex(20, 100, week_reset=NOW + timedelta(minutes=35)),
     )
-    assert cursor_summary_label(snapshot) == format_metric_line("Auto+Composer", 38)
-    assert codex_summary_label(snapshot) == format_metric_line("5시간", 52)
-    assert claude_summary_label(snapshot) == format_metric_line("5시간", 24)
+    entries = menubar_entries(store, NOW, T)
+    assert [e.text for e in entries] == ["⛔1:20", "⛔35m"]
+    tip = menubar_tooltip(store, NOW)
+    assert "한도 소진, 1시간 20분 후 리셋" in tip
 
 
-def test_cursor_billing_reset_line():
-    fetched = datetime(2026, 4, 12, 10, 0, tzinfo=timezone.utc)
-    billing_end = datetime(2026, 5, 2, 14, 11, 55, tzinfo=timezone.utc)
-    line = format_cursor_billing_reset_line(fetched, billing_end)
+def test_short_countdown_format():
+    from usage_tracker.popover import format_short_countdown
 
-    assert "후 리셋" in line
-    assert "까지" in line
-    assert format_local_date(billing_end) in line
-    assert "20일" in line
+    assert format_short_countdown(80 * 60) == "1:20"
+    assert format_short_countdown(35 * 60) == "35m"
+    assert format_short_countdown(20) == "1m"
+    assert format_short_countdown(2 * 86400 + 3 * 3600) == "2d3h"
 
 
-def test_codex_reset_lines_show_end_time_and_date():
-    fetched = datetime(2026, 6, 12, 10, 0, tzinfo=timezone.utc)
-    five_hour_line = format_codex_five_hour_reset_line(fetched, 3 * 3600 + 22 * 60)
-    weekly_line = format_codex_weekly_reset_line(fetched, 4 * 86400 + 8 * 3600)
-
-    assert "3시간 22분 후 리셋" in five_hour_line
-    assert "까지" in five_hour_line
-    ends_five = reset_end_time(fetched, 3 * 3600 + 22 * 60)
-    assert format_local_time(ends_five) in five_hour_line
-
-    assert "4일 8시간 후 리셋" in weekly_line
-    ends_week = reset_end_time(fetched, 4 * 86400 + 8 * 3600)
-    assert format_local_date(ends_week) in weekly_line
+def test_inf_and_nan_stored_values_do_not_break_menu():
+    store = StateStore()
+    bad = claude(float("nan"), float("inf"))
+    store.update("claude", bad)
+    lines = build_menu_lines(store, NOW, T, 60)
+    assert "한도 데이터 없음" in "\n".join(l.text for l in lines)
+    assert [e.text for e in menubar_entries(store, NOW, T)][0] == "—"
 
 
-def test_build_detail_lines():
-    snapshot = AppSnapshot(
-        cursor=CursorUsage(
-            38,
-            12,
-            datetime(2026, 5, 2, tzinfo=timezone.utc),
-            datetime.now(timezone.utc),
-            membership_type="pro_plus",
-        ),
-        codex=CodexUsage(52, 12000, 41, 345600, datetime.now(timezone.utc), plan_type="team"),
-        claude=ClaudeUsage(24, 12000, 17, 345600, datetime.now(timezone.utc)),
-    )
-    lines = build_detail_lines(snapshot, stale=False)
+def test_one_service_display_error_does_not_break_other(monkeypatch):
+    import usage_tracker.popover as popover
 
-    assert lines[0] == "▸ Cursor Pro+"
-    assert "▸ Codex Team" in lines
-    assert "▸ Claude" in lines
-    assert any("Auto+Composer" in line for line in lines)
-    assert any("5시간" in line for line in lines)
-    assert any("갱신" in line for line in lines)
+    original = popover.build_service_lines
+
+    def flaky(state, *args):
+        if state.service == "claude":
+            raise ValueError("boom")
+        return original(state, *args)
+
+    monkeypatch.setattr(popover, "build_service_lines", flaky)
+    store = store_with(claude=claude(), codex=codex())
+    joined = "\n".join(l.text for l in build_menu_lines(store, NOW, T, 60))
+    assert "Claude  ·  표시 오류" in joined
+    assert "52% 사용" in joined
 
 
-def test_build_detail_lines_error_shows_message_only():
-    snapshot = AppSnapshot(
-        cursor=CursorUsage(
-            0,
-            0,
-            datetime(2026, 5, 2, tzinfo=timezone.utc),
-            datetime.now(timezone.utc),
-            error="CURSOR_SESSION_TOKEN이 설정되지 않았습니다",
-        ),
-        codex=CodexUsage(52, 12000, 41, 345600, datetime.now(timezone.utc), plan_type="team"),
-        claude=ClaudeUsage(
-            0,
-            0,
-            0,
-            0,
-            datetime.now(timezone.utc),
-            error="Claude Code 로그인 필요: `claude login` 실행",
-        ),
-    )
-    lines = build_detail_lines(snapshot, stale=False)
-    text = "\n".join(lines)
-
-    assert "▸ Cursor" in text
-    assert "CURSOR_SESSION_TOKEN" in text
-    assert "Auto+Composer" not in text
-    assert "▸ Claude" in text
-    assert "claude login" in text
-    assert "▸ Codex Team" in text
+def test_notification_unavailable_line():
+    store = store_with(claude=claude())
+    lines = build_menu_lines(store, NOW, T, 60, notification_error="RuntimeError")
+    assert any("알림 사용 불가" in l.text for l in lines)
+    assert not any("알림 사용 불가" in l.text for l in build_menu_lines(store, NOW, T, 60))
 
 
-def test_build_detail_lines_skips_unfetched_service():
-    snapshot = AppSnapshot(
-        cursor=CursorUsage(
-            38,
-            12,
-            datetime(2026, 5, 2, tzinfo=timezone.utc),
-            datetime.now(timezone.utc),
-        ),
-        codex=None,
-        claude=None,
-    )
-    lines = build_detail_lines(snapshot, stale=False)
-    text = "\n".join(lines)
 
-    assert "▸ Cursor" in text
-    assert "▸ Codex" not in text
-    assert "▸ Claude" not in text
+def test_service_card_matches_menu_rules():
+    from usage_tracker.popover import build_service_card
+
+    store = store_with(codex=codex(52, 100, plan_type="team", at=NOW))
+    later = NOW + timedelta(minutes=3)
+    store.update("codex", codex_error(at=later))
+    card = build_service_card(store.get("codex"), later, T, store.stale_after)
+    assert (card.name, card.plan, card.badge, card.dimmed) == ("Codex", "Team", "갱신 실패", True)
+    assert [(r.label, r.kind, r.percent) for r in card.rows] == [("5시간", "value", 52), ("주간", "value", 100)]
+    assert card.rows[1].level == StatusLevel.RED
+    kinds = [n.kind for n in card.notes]
+    assert kinds == ["alert", "error", "info"]
+    assert card.notes[0].text.startswith("주간 한도 소진 · ") and card.notes[0].text.endswith("후 다시 사용 가능")
+    assert "⛔" not in card.notes[0].text
 
 
-def test_build_detail_text():
-    snapshot = AppSnapshot(
-        cursor=CursorUsage(
-            38,
-            12,
-            datetime(2026, 5, 2, tzinfo=timezone.utc),
-            datetime.now(timezone.utc),
-            membership_type="pro",
-        ),
-        codex=CodexUsage(52, 12000, 41, 345600, datetime.now(timezone.utc), plan_type="plus"),
-    )
-    text = build_detail_text(snapshot, stale=False)
+def test_service_card_missing_and_expired_rows():
+    from usage_tracker.popover import build_service_card
 
-    assert "Cursor Pro" in text
-    assert "Cursor Pro+" not in text
-    assert "Codex Plus" in text
-    assert "Codex Team" not in text
-
-
-def test_cursor_section_title_without_membership():
-    snapshot = AppSnapshot(
-        cursor=CursorUsage(38, 12, datetime(2026, 5, 2, tzinfo=timezone.utc), datetime.now(timezone.utc)),
-        codex=None,
-    )
-    assert cursor_section_title(snapshot) == "▸ Cursor"
-
-
-def test_claude_section_title():
-    snapshot = AppSnapshot(
-        cursor=None,
-        claude=ClaudeUsage(24, 12000, 17, 345600, datetime.now(timezone.utc)),
-    )
-    assert claude_section_title(snapshot) == "▸ Claude"
-
-
-def test_codex_section_title_without_plan():
-    snapshot = AppSnapshot(
-        cursor=None,
-        codex=CodexUsage(52, 12000, 41, 345600, datetime.now(timezone.utc)),
-    )
-    assert codex_section_title(snapshot) == "▸ Codex"
+    store = store_with(claude=claude(None, 40, week_reset=NOW + timedelta(minutes=1)))
+    card = build_service_card(store.get("claude"), NOW + timedelta(minutes=2), T, store.stale_after)
+    assert [(r.kind, r.detail) for r in card.rows] == [
+        ("missing", "한도 데이터 없음"),
+        ("expired", "리셋됨 · 새 값 대기"),
+    ]
+    loading = build_service_card(StateStore().get("codex"), NOW, T, StateStore().stale_after)
+    assert loading.badge == "조회 중" and loading.rows == ()

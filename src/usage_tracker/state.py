@@ -2,180 +2,76 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from enum import Enum
 
-from usage_tracker.models import AppSnapshot, ClaudeUsage, CodexUsage, CursorUsage, StatusLevel
-
-STATUS_EMOJI = {
-    StatusLevel.GREEN: "🟢",
-    StatusLevel.YELLOW: "🟡",
-    StatusLevel.RED: "🔴",
-}
+from usage_tracker.models import SERVICES, Usage
 
 STALE_AFTER = timedelta(minutes=5)
 
 
-@dataclass(frozen=True)
-class MenubarEntry:
+class ServiceStatus(str, Enum):
+    LOADING = "loading"  # 아직 조회 결과가 없음
+    OK = "ok"  # 최신 조회 성공
+    STALE = "stale"  # 최신 조회는 성공했지만 오래됨(조회가 멈춤)
+    ERROR = "error"  # 최신 조회 실패, 마지막 정상 값 표시 중
+    FAILED = "failed"  # 정상 값이 한 번도 없고 조회 실패
+
+
+@dataclass
+class ServiceState:
     service: str
-    label: str
-    status: StatusLevel
+    last_good: Usage | None = None
+    last_error: str | None = None
+    last_attempt_at: datetime | None = None
+
+    @property
+    def last_success_at(self) -> datetime | None:
+        return self.last_good.fetched_at if self.last_good else None
+
+    def is_stale(self, now: datetime, stale_after: timedelta) -> bool:
+        success = self.last_success_at
+        return success is not None and now - success > stale_after
+
+    def status(self, now: datetime, stale_after: timedelta) -> ServiceStatus:
+        if self.last_good is None:
+            return ServiceStatus.FAILED if self.last_error else ServiceStatus.LOADING
+        if self.last_error:
+            return ServiceStatus.ERROR
+        if self.is_stale(now, stale_after):
+            return ServiceStatus.STALE
+        return ServiceStatus.OK
 
 
 class StateStore:
-    def __init__(self) -> None:
-        self._cursor: CursorUsage | None = None
-        self._codex: CodexUsage | None = None
-        self._claude: ClaudeUsage | None = None
+    """서비스별 마지막 정상 값과 최신 오류를 따로 보관한다. 메인 스레드에서만 갱신한다."""
 
-    def update(
-        self,
-        cursor: CursorUsage | None = None,
-        codex: CodexUsage | None = None,
-        claude: ClaudeUsage | None = None,
-    ) -> None:
-        if cursor is not None:
-            if cursor.error is None or self._cursor is None:
-                self._cursor = cursor
-            else:
-                self._cursor = CursorUsage(
-                    auto_percent=self._cursor.auto_percent,
-                    api_percent=self._cursor.api_percent,
-                    billing_cycle_end=self._cursor.billing_cycle_end,
-                    fetched_at=cursor.fetched_at,
-                    membership_type=self._cursor.membership_type,
-                    error=cursor.error,
-                )
-        if codex is not None:
-            if codex.error is None or self._codex is None:
-                self._codex = codex
-            else:
-                self._codex = CodexUsage(
-                    five_hour_used_percent=self._codex.five_hour_used_percent,
-                    five_hour_reset_seconds=self._codex.five_hour_reset_seconds,
-                    seven_day_used_percent=self._codex.seven_day_used_percent,
-                    seven_day_reset_seconds=self._codex.seven_day_reset_seconds,
-                    fetched_at=codex.fetched_at,
-                    plan_type=self._codex.plan_type,
-                    error=codex.error,
-                )
-        if claude is not None:
-            if claude.error is None or self._claude is None:
-                self._claude = claude
-            else:
-                self._claude = ClaudeUsage(
-                    five_hour_used_percent=self._claude.five_hour_used_percent,
-                    five_hour_reset_seconds=self._claude.five_hour_reset_seconds,
-                    seven_day_used_percent=self._claude.seven_day_used_percent,
-                    seven_day_reset_seconds=self._claude.seven_day_reset_seconds,
-                    fetched_at=claude.fetched_at,
-                    error=claude.error,
-                )
+    def __init__(self, stale_after: timedelta = STALE_AFTER) -> None:
+        self.stale_after = stale_after
+        self._services = {service: ServiceState(service) for service in SERVICES}
+        self.last_refresh_at: datetime | None = None
 
-    def snapshot(self) -> AppSnapshot:
-        return AppSnapshot(cursor=self._cursor, codex=self._codex, claude=self._claude)
+    def update(self, service: str, usage: Usage) -> None:
+        state = self._services[service]
+        state.last_attempt_at = usage.fetched_at
+        if usage.error:
+            # 마지막 정상 값과 그 조회 시각은 그대로 둔다.
+            state.last_error = usage.error
+        else:
+            state.last_good = usage
+            state.last_error = None
 
-    def _cursor_display(self) -> str:
-        if self._cursor is None or self._cursor.error:
-            return "?"
-        return f"{self._cursor.auto_percent:.0f}"
+    def update_all(self, results: dict[str, Usage], at: datetime | None = None) -> None:
+        for service in SERVICES:
+            if service in results:
+                self.update(service, results[service])
+        self.last_refresh_at = at or datetime.now(timezone.utc)
 
-    def _codex_display(self) -> str:
-        if self._codex is None or self._codex.error:
-            return "?"
-        return f"{self._codex.five_hour_used_percent:.0f}"
+    def get(self, service: str) -> ServiceState:
+        return self._services[service]
 
-    def _claude_display(self) -> str:
-        if self._claude is None or self._claude.error:
-            return "?"
-        return f"{self._claude.five_hour_used_percent:.0f}"
+    def services(self) -> list[ServiceState]:
+        return [self._services[service] for service in SERVICES]
 
-    def menubar_cursor_label(self) -> str:
-        return self._cursor_display()
-
-    def menubar_codex_label(self) -> str:
-        return self._codex_display()
-
-    def menubar_claude_label(self) -> str:
-        return self._claude_display()
-
-    def menubar_entries(self) -> list[MenubarEntry]:
-        entries: list[MenubarEntry] = []
-        if self._cursor and not self._cursor.error:
-            entries.append(
-                MenubarEntry(
-                    "cursor",
-                    f"{self._cursor.auto_percent:.0f}",
-                    StatusLevel.from_percent(self._cursor.auto_percent),
-                )
-            )
-        if self._codex and not self._codex.error:
-            entries.append(
-                MenubarEntry(
-                    "codex",
-                    f"{self._codex.five_hour_used_percent:.0f}",
-                    StatusLevel.from_percent(self._codex.five_hour_used_percent),
-                )
-            )
-        if self._claude and not self._claude.error:
-            entries.append(
-                MenubarEntry(
-                    "claude",
-                    f"{self._claude.five_hour_used_percent:.0f}",
-                    StatusLevel.from_percent(self._claude.five_hour_used_percent),
-                )
-            )
-        return entries
-
-    def has_menubar_entries(self) -> bool:
-        return bool(self.menubar_entries())
-
-    def is_unavailable(self) -> bool:
-        return not self.has_menubar_entries()
-
-    def menubar_title_fallback(self) -> str:
-        entries = self.menubar_entries()
-        if not entries:
-            return "⚠ —"
-        parts = [
-            f"{STATUS_EMOJI[entry.status]} {entry.label}%"
-            for entry in entries
-        ]
-        return "  ·  ".join(parts)
-
-    def menubar_title(self) -> str:
-        return self.menubar_title_fallback()
-
-    def cursor_status_level(self) -> StatusLevel:
-        if self._cursor is None or self._cursor.error:
-            return StatusLevel.YELLOW
-        return StatusLevel.from_percent(self._cursor.auto_percent)
-
-    def codex_status_level(self) -> StatusLevel:
-        if self._codex is None or self._codex.error:
-            return StatusLevel.YELLOW
-        return StatusLevel.from_percent(self._codex.five_hour_used_percent)
-
-    def claude_status_level(self) -> StatusLevel:
-        if self._claude is None or self._claude.error:
-            return StatusLevel.YELLOW
-        return StatusLevel.from_percent(self._claude.five_hour_used_percent)
-
-    def status_level(self) -> StatusLevel:
-        percents: list[float] = []
-        if self._cursor and not self._cursor.error:
-            percents.append(self._cursor.auto_percent)
-        if self._codex and not self._codex.error:
-            percents.append(self._codex.five_hour_used_percent)
-        if self._claude and not self._claude.error:
-            percents.append(self._claude.five_hour_used_percent)
-        if not percents:
-            return StatusLevel.YELLOW
-        return StatusLevel.from_percent(max(percents))
-
-    def is_stale(self) -> bool:
-        now = datetime.now(timezone.utc)
-        for usage in (self._cursor, self._codex, self._claude):
-            if usage and not usage.error:
-                if now - usage.fetched_at > STALE_AFTER:
-                    return True
-        return False
+    def status(self, service: str, now: datetime | None = None) -> ServiceStatus:
+        now = now or datetime.now(timezone.utc)
+        return self._services[service].status(now, self.stale_after)

@@ -1,76 +1,56 @@
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 
-from usage_tracker.models import ClaudeUsage, CodexUsage, CursorUsage, StatusLevel
-from usage_tracker.state import StateStore
-
-
-def make_cursor(auto: float = 38.0, api: float = 12.0) -> CursorUsage:
-    now = datetime.now(timezone.utc)
-    return CursorUsage(
-        auto_percent=auto,
-        api_percent=api,
-        billing_cycle_end=now + timedelta(days=20),
-        fetched_at=now,
-    )
+from tests.helpers import NOW, claude, claude_error, codex, codex_error
+from usage_tracker.state import ServiceStatus, StateStore
 
 
-def make_codex(five: float = 52.0) -> CodexUsage:
-    now = datetime.now(timezone.utc)
-    return CodexUsage(
-        five_hour_used_percent=five,
-        five_hour_reset_seconds=12000,
-        seven_day_used_percent=41.0,
-        seven_day_reset_seconds=345600,
-        fetched_at=now,
-    )
-
-
-def make_claude(five: float = 24.0) -> ClaudeUsage:
-    now = datetime.now(timezone.utc)
-    return ClaudeUsage(
-        five_hour_used_percent=five,
-        five_hour_reset_seconds=12000,
-        seven_day_used_percent=17.0,
-        seven_day_reset_seconds=345600,
-        fetched_at=now,
-    )
-
-
-def test_menubar_title():
+def test_initial_status_is_loading():
     store = StateStore()
-    store.update(cursor=make_cursor(), codex=make_codex(), claude=make_claude())
-    assert store.menubar_title() == "🟢 38%  ·  🟡 52%  ·  🟢 24%"
+    assert [s.service for s in store.services()] == ["claude", "codex"]
+    assert store.status("claude", NOW) == ServiceStatus.LOADING
 
 
-def test_menubar_title_partial_error():
+def test_first_failure_is_failed_without_fake_data():
     store = StateStore()
-    cursor = make_cursor()
-    cursor.error = "세션 만료"
-    store.update(cursor=cursor, codex=make_codex(), claude=make_claude())
-    assert store.menubar_title() == "🟡 52%  ·  🟢 24%"
+    store.update("codex", codex_error())
+    state = store.get("codex")
+    assert store.status("codex", NOW) == ServiceStatus.FAILED
+    assert state.last_good is None
+    assert state.last_success_at is None
 
 
-def test_menubar_title_all_failed():
+def test_failure_keeps_last_good_value_and_real_success_time():
     store = StateStore()
-    cursor = make_cursor()
-    cursor.error = "세션 만료"
-    codex = make_codex()
-    codex.error = "Codex 인증 필요"
-    claude = make_claude()
-    claude.error = "Claude Code 로그인 필요"
-    store.update(cursor=cursor, codex=codex, claude=claude)
-    assert store.menubar_title() == "⚠ —"
+    good = codex(52, 41, at=NOW)
+    store.update("codex", good)
+    later = NOW + timedelta(minutes=2)
+    store.update("codex", codex_error(at=later))
+
+    state = store.get("codex")
+    assert store.status("codex", later) == ServiceStatus.ERROR
+    assert state.last_good is good
+    assert state.last_success_at == NOW  # 실패 시각으로 덮어쓰지 않는다
+    assert state.last_attempt_at == later
+    assert state.last_error
 
 
-def test_status_level_uses_worst_default_metric():
+def test_recovery_after_failure_clears_error():
     store = StateStore()
-    store.update(cursor=make_cursor(auto=30), codex=make_codex(five=85), claude=make_claude())
-    assert store.status_level() == StatusLevel.RED
+    store.update("claude", claude_error())
+    store.update("claude", claude(30, 20, at=NOW + timedelta(minutes=1)))
+    assert store.status("claude", NOW + timedelta(minutes=1)) == ServiceStatus.OK
+    assert store.get("claude").last_error is None
 
 
-def test_stale_detection():
+def test_stale_when_last_success_is_old():
+    store = StateStore(stale_after=timedelta(minutes=5))
+    store.update("claude", claude(at=NOW))
+    assert store.status("claude", NOW + timedelta(minutes=4)) == ServiceStatus.OK
+    assert store.status("claude", NOW + timedelta(minutes=6)) == ServiceStatus.STALE
+
+
+def test_update_all_records_refresh_time_and_ignores_missing_services():
     store = StateStore()
-    old = make_cursor()
-    old.fetched_at = datetime.now(timezone.utc) - timedelta(minutes=6)
-    store.update(cursor=old, codex=make_codex(), claude=make_claude())
-    assert store.is_stale() is True
+    store.update_all({"claude": claude()}, at=NOW)
+    assert store.last_refresh_at == NOW
+    assert store.status("codex", NOW) == ServiceStatus.LOADING

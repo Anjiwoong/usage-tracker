@@ -1,27 +1,68 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from dotenv import load_dotenv
 
+from usage_tracker.models import DEFAULT_CRITICAL, DEFAULT_WARN, Thresholds
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+
+DEFAULT_POLL_INTERVAL = 60
+MIN_POLL_INTERVAL = 15
+MAX_POLL_INTERVAL = 3600
 
 
 @dataclass(frozen=True)
 class Config:
-    cursor_session_token: str
-    poll_interval_seconds: int
-    alert_threshold_warn: int
-    alert_threshold_critical: int
+    poll_interval_seconds: int = DEFAULT_POLL_INTERVAL
+    alert_threshold_warn: int = DEFAULT_WARN
+    alert_threshold_critical: int = DEFAULT_CRITICAL
+    warnings: tuple[str, ...] = field(default=())
+
+    @property
+    def thresholds(self) -> Thresholds:
+        return Thresholds(self.alert_threshold_warn, self.alert_threshold_critical)
+
+
+def _read_int(name: str, default: int, warnings: list[str]) -> int:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        return int(float(raw.strip()))
+    except (ValueError, OverflowError):
+        warnings.append(f"{name}={raw!r}는 숫자가 아니어서 기본값 {default}을 사용합니다")
+        return default
 
 
 def load_config() -> Config:
     load_dotenv(PROJECT_ROOT / ".env")
+    warnings: list[str] = []
+
+    interval = _read_int("POLL_INTERVAL_SECONDS", DEFAULT_POLL_INTERVAL, warnings)
+    if not MIN_POLL_INTERVAL <= interval <= MAX_POLL_INTERVAL:
+        clamped = min(max(interval, MIN_POLL_INTERVAL), MAX_POLL_INTERVAL)
+        warnings.append(
+            f"POLL_INTERVAL_SECONDS={interval}는 범위({MIN_POLL_INTERVAL}~{MAX_POLL_INTERVAL}초)를 "
+            f"벗어나 {clamped}초를 사용합니다"
+        )
+        interval = clamped
+
+    warn = _read_int("ALERT_THRESHOLD_WARN", DEFAULT_WARN, warnings)
+    critical = _read_int("ALERT_THRESHOLD_CRITICAL", DEFAULT_CRITICAL, warnings)
+    if not (1 <= warn < critical <= 100):
+        warnings.append(
+            f"임계값(경고 {warn}, 위험 {critical})은 1 ≤ 경고 < 위험 ≤ 100 이어야 해서 "
+            f"기본값 {DEFAULT_WARN}/{DEFAULT_CRITICAL}을 사용합니다"
+        )
+        warn, critical = DEFAULT_WARN, DEFAULT_CRITICAL
+
     return Config(
-        cursor_session_token=os.getenv("CURSOR_SESSION_TOKEN", ""),
-        poll_interval_seconds=int(os.getenv("POLL_INTERVAL_SECONDS", "60")),
-        alert_threshold_warn=int(os.getenv("ALERT_THRESHOLD_WARN", "80")),
-        alert_threshold_critical=int(os.getenv("ALERT_THRESHOLD_CRITICAL", "90")),
+        poll_interval_seconds=interval,
+        alert_threshold_warn=warn,
+        alert_threshold_critical=critical,
+        warnings=tuple(warnings),
     )

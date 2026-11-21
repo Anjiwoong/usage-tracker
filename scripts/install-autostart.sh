@@ -15,6 +15,13 @@ if [[ ! -x "${PYTHON}" ]]; then
   exit 1
 fi
 
+# macOS 알림(rumps)은 python 옆 Info.plist의 CFBundleIdentifier가 필요하다. 이미 있으면 건너뛴다.
+INFO_PLIST="$(dirname "${PYTHON}")/Info.plist"
+if ! /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "${INFO_PLIST}" >/dev/null 2>&1; then
+  /usr/libexec/PlistBuddy -c 'Add :CFBundleIdentifier string "com.usage-tracker.menubar"' "${INFO_PLIST}"
+  echo "✓ 알림용 Info.plist 설정: ${INFO_PLIST}"
+fi
+
 mkdir -p "${LOG_DIR}" "${LAUNCH_AGENTS}" "$(dirname "${WRAPPER}")"
 
 cat > "${WRAPPER}" <<EOF

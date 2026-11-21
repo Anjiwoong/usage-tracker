@@ -2,78 +2,91 @@ from __future__ import annotations
 
 from AppKit import (
     NSAttributedString,
+    NSColor,
     NSFont,
     NSFontAttributeName,
+    NSForegroundColorAttributeName,
     NSMutableAttributedString,
     NSTextAttachment,
 )
 
-from usage_tracker.icons import claude_icon_path, codex_icon_path, cursor_icon_path
-from usage_tracker.state import STATUS_EMOJI, MenubarEntry, StateStore
+from usage_tracker.icons import service_icon_path
+from usage_tracker.menu_style import level_color
+from usage_tracker.models import StatusLevel
+from usage_tracker.popover import MenubarEntry, menubar_fallback_title
 
 ICON_SIZE = 14.0
 
-SERVICE_ICONS = {
-    "cursor": (cursor_icon_path, "◆"),
-    "codex": (codex_icon_path, "◈"),
-    "claude": (claude_icon_path, "◇"),
-}
+FALLBACK_GLYPHS = {"claude": "◇", "codex": "◈"}
+
+_icon_cache: dict[str, object] = {}
 
 
 def _scaled_icon(path: str):
     from AppKit import NSImage
 
-    image = NSImage.alloc().initByReferencingFile_(path)
-    image.setScalesWhenResized_(True)
-    image.setSize_((ICON_SIZE, ICON_SIZE))
+    image = _icon_cache.get(path)
+    if image is None:
+        image = NSImage.alloc().initByReferencingFile_(path)
+        image.setScalesWhenResized_(True)
+        image.setSize_((ICON_SIZE, ICON_SIZE))
+        _icon_cache[path] = image
     return image
 
 
-def _icon_attachment(path: str | None, fallback: str) -> NSAttributedString:
+def _icon_attachment(service: str) -> NSAttributedString:
+    path = service_icon_path(service)
     if path:
         attachment = NSTextAttachment.alloc().init()
         attachment.setImage_(_scaled_icon(path))
-        attachment.setBounds_(((0, -3, ICON_SIZE, ICON_SIZE)))
+        attachment.setBounds_(((0, -3), (ICON_SIZE, ICON_SIZE)))
         return NSAttributedString.attributedStringWithAttachment_(attachment)
-    return NSAttributedString.alloc().initWithString_(fallback)
+    return NSAttributedString.alloc().initWithString_(FALLBACK_GLYPHS.get(service, "•"))
+
+
+def _entry_color(entry: MenubarEntry) -> NSColor | None:
+    if entry.dimmed:
+        return NSColor.secondaryLabelColor()
+    if entry.level in (StatusLevel.YELLOW, StatusLevel.RED):
+        return level_color(entry.level)
+    # 평상시엔 labelColor — 초록 표시를 반복하지 않는다. attributedTitle은 색을 지정하지 않으면
+    # 기본 검정으로 그려져 다크 메뉴바에서 안 보이므로, 외형에 따라 바뀌는 동적 색을 명시한다.
+    return NSColor.labelColor()
 
 
 def build_menubar_attributed_title(entries: list[MenubarEntry]) -> NSMutableAttributedString:
-    font = NSFont.menuBarFontOfSize_(0)
-    attributes = {NSFontAttributeName: font}
+    font = NSFont.monospacedDigitSystemFontOfSize_weight_(NSFont.systemFontSize() - 0.5, 0.0)
     result = NSMutableAttributedString.alloc().init()
 
-    def append_text(text: str) -> None:
-        part = NSAttributedString.alloc().initWithString_attributes_(text, attributes)
-        result.appendAttributedString_(part)
+    def append_text(text: str, color: NSColor | None = None) -> None:
+        attributes = {NSFontAttributeName: font}
+        if color is not None:
+            attributes[NSForegroundColorAttributeName] = color
+        result.appendAttributedString_(NSAttributedString.alloc().initWithString_attributes_(text, attributes))
 
     for index, entry in enumerate(entries):
         if index > 0:
-            append_text("   ")
-        icon_fn, fallback = SERVICE_ICONS[entry.service]
-        append_text(f"{STATUS_EMOJI[entry.status]} ")
-        result.appendAttributedString_(_icon_attachment(icon_fn(), fallback))
-        append_text(f" {entry.label}%")
+            append_text("  ")
+        result.appendAttributedString_(_icon_attachment(entry.service))
+        append_text(f" {entry.text}", _entry_color(entry))
     return result
 
 
-def apply_menubar_display(app, state: StateStore) -> None:
-    entries = state.menubar_entries()
-    if not entries:
-        app.title = "⚠ —"
-        app.icon = None
-        return
-
+def apply_menubar_display(app, entries: list[MenubarEntry], tooltip: str) -> None:
+    """메인 스레드에서만 호출한다."""
     try:
         nsitem = app._nsapp.nsstatusitem
+        button = nsitem.button()
+    except AttributeError:
+        button = None  # 아직 앱 루프 시작 전
+    if button is None:
+        app.title = menubar_fallback_title(entries)
+        return
+    try:
         nsitem.setImage_(None)
         nsitem.setTitle_("")
-        attributed = build_menubar_attributed_title(entries)
-        button = nsitem.button()
-        if button is not None:
-            button.setAttributedTitle_(attributed)
-            return
+        button.setAttributedTitle_(build_menubar_attributed_title(entries))
+        button.setToolTip_(tooltip)
+        button.setAccessibilityLabel_(tooltip.replace("\n", ". "))
     except Exception:  # noqa: BLE001
-        pass
-
-    app.title = state.menubar_title_fallback()
+        app.title = menubar_fallback_title(entries)

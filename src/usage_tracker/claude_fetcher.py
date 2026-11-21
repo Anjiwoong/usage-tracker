@@ -1,83 +1,228 @@
 from __future__ import annotations
 
+import hashlib
 import json
+import os
+import re
+import subprocess
+import sys
+import unicodedata
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
 import httpx
 
-from usage_tracker.models import ClaudeUsage
+from usage_tracker.models import ClaudeUsage, clean_percent
 
 CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
-DEFAULT_CREDENTIALS_PATH = Path.home() / ".claude" / ".credentials.json"
+LOGIN_HINT = "터미널에서 `claude auth login` 실행"
+
+# macOS: Claude Code는 기본적으로 키체인에 저장하고 .credentials.json은 대체 수단이다.
+# 이름 규칙은 Claude Code CLI와 같다:
+#   서비스 "Claude Code-credentials" (+ CLAUDE_CONFIG_DIR가 있으면 "-" + sha256(경로)[:8])
+#   계정 $USER (허용 문자 외이면 "claude-code-user")
+SECURITY_BIN = "/usr/bin/security"
+KEYCHAIN_SERVICE = "Claude Code-credentials"
+KEYCHAIN_TIMEOUT_SECONDS = 5
+KEYCHAIN_NOT_FOUND_EXIT = 44
+_ACCOUNT_RE = re.compile(r"^[a-zA-Z0-9._-]+$")
 
 
-def load_access_token() -> str | None:
-    if not DEFAULT_CREDENTIALS_PATH.is_file():
-        return None
+def claude_config_dir() -> Path:
+    configured = os.environ.get("CLAUDE_CONFIG_DIR")
+    return Path(configured) if configured else Path.home() / ".claude"
 
+
+def credentials_paths() -> list[Path]:
+    """$CLAUDE_CONFIG_DIR/.credentials.json → ~/.claude/.credentials.json 순서."""
+    default = Path.home() / ".claude" / ".credentials.json"
+    paths = [claude_config_dir() / ".credentials.json"]
+    if paths[0] != default:
+        paths.append(default)
+    return paths
+
+
+def keychain_service_name() -> str:
+    override = os.environ.get("CLAUDE_SECURESTORAGE_CONFIG_DIR")
+    if override is not None:
+        source = override
+    else:
+        source = os.environ.get("CLAUDE_CONFIG_DIR") or ""
+    if not source:
+        return KEYCHAIN_SERVICE
+    normalized = unicodedata.normalize("NFC", source)
+    return f"{KEYCHAIN_SERVICE}-{hashlib.sha256(normalized.encode()).hexdigest()[:8]}"
+
+
+def keychain_account() -> str:
+    user = os.environ.get("USER")
+    if not user:
+        try:
+            import pwd
+
+            user = pwd.getpwuid(os.getuid()).pw_name
+        except Exception:  # noqa: BLE001
+            user = ""
+    return user if user and _ACCOUNT_RE.match(user) else "claude-code-user"
+
+
+@dataclass(frozen=True)
+class TokenLookup:
+    token: str | None
+    problem: str | None = None  # 토큰을 못 찾은 이유(사용자 안내용, 비밀 값 없음)
+    source: str | None = None  # "keychain" | "file"
+
+
+def _token_from_json(text: str) -> str | None:
     try:
-        data = json.loads(DEFAULT_CREDENTIALS_PATH.read_text())
-    except (OSError, json.JSONDecodeError):
+        data = json.loads(text)
+    except (json.JSONDecodeError, TypeError):
         return None
-
+    if not isinstance(data, dict):
+        return None
     oauth = data.get("claudeAiOauth") or data.get("claude_ai_oauth") or {}
+    if not isinstance(oauth, dict):
+        return None
     token = oauth.get("accessToken") or oauth.get("access_token")
     return token if isinstance(token, str) and token else None
 
 
-def _reset_seconds(resets_at: str | None, now: datetime) -> int:
-    if not resets_at:
-        return 0
-    reset_dt = datetime.fromisoformat(resets_at.replace("Z", "+00:00"))
+def _token_from_path(path: Path) -> TokenLookup:
+    if not path.is_file():
+        return TokenLookup(None)
+    try:
+        token = _token_from_json(path.read_text())
+    except OSError:
+        return TokenLookup(None, "인증 파일을 읽을 수 없음")
+    if token is None:
+        return TokenLookup(None, "인증 파일 형식 오류")
+    return TokenLookup(token, source="file")
+
+
+def _token_from_keychain() -> TokenLookup:
+    """읽기만 한다(키체인 수정·토큰 갱신 없음). 출력값은 로그에 남기지 않는다."""
+    if not os.path.isfile(SECURITY_BIN):
+        return TokenLookup(None)
+    try:
+        result = subprocess.run(
+            [
+                SECURITY_BIN,
+                "find-generic-password",
+                "-a",
+                keychain_account(),
+                "-s",
+                keychain_service_name(),
+                "-w",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=KEYCHAIN_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        return TokenLookup(None, "키체인 응답 시간 초과 (잠금 해제 확인)")
+    except OSError:
+        return TokenLookup(None, "키체인을 읽을 수 없음")
+    if result.returncode == KEYCHAIN_NOT_FOUND_EXIT:
+        return TokenLookup(None)
+    if result.returncode != 0:
+        return TokenLookup(None, "키체인 접근 거부 또는 잠김 (허용 후 새로고침)")
+    token = _token_from_json(result.stdout.strip())
+    if token is None:
+        return TokenLookup(None, "키체인 인증 정보 형식 오류")
+    return TokenLookup(token, source="keychain")
+
+
+def find_access_token() -> TokenLookup:
+    lookups = []
+    if sys.platform == "darwin":
+        lookups.append(_token_from_keychain)
+    lookups.extend(lambda path=path: _token_from_path(path) for path in credentials_paths())
+    problem = None
+    for lookup in lookups:
+        found = lookup()
+        if found.token:
+            return found
+        problem = problem or found.problem
+    return TokenLookup(None, problem)
+
+
+def load_access_token() -> str | None:
+    return find_access_token().token
+
+
+def _parse_resets_at(resets_at: object) -> datetime | None:
+    if not resets_at or not isinstance(resets_at, str):
+        return None
+    try:
+        reset_dt = datetime.fromisoformat(resets_at.replace("Z", "+00:00"))
+    except ValueError:
+        return None
     if reset_dt.tzinfo is None:
         reset_dt = reset_dt.replace(tzinfo=timezone.utc)
+    return reset_dt
+
+
+def _reset_seconds(reset_dt: datetime | None, now: datetime) -> int:
+    if reset_dt is None:
+        return 0
     return max(0, int((reset_dt - now).total_seconds()))
 
 
-def _bucket_utilization(bucket: dict | None) -> float:
+def _bucket_utilization(bucket: dict | None) -> float | None:
+    """한도 정보가 없거나 잘못된 값이면 None — 0%로 꾸미지 않는다(검증 방침: models.clean_percent)."""
     if not bucket:
-        return 0.0
-    if "utilization" in bucket:
-        return float(bucket["utilization"])
-    if "used_percentage" in bucket:
-        return float(bucket["used_percentage"])
-    return 0.0
+        return None
+    for key in ("utilization", "used_percentage"):
+        if bucket.get(key) is not None:
+            return clean_percent(bucket.get(key))
+    return None
 
 
 def parse_claude_usage(data: dict) -> ClaudeUsage:
     now = datetime.now(timezone.utc)
-    five_hour = data.get("five_hour")
-    seven_day = data.get("seven_day")
+    if not isinstance(data, dict):
+        raise ValueError("Claude 응답 형식 오류")
+    five_hour = data.get("five_hour") if isinstance(data.get("five_hour"), dict) else None
+    seven_day = data.get("seven_day") if isinstance(data.get("seven_day"), dict) else None
+    five_reset = _parse_resets_at(five_hour.get("resets_at") if five_hour else None)
+    seven_reset = _parse_resets_at(seven_day.get("resets_at") if seven_day else None)
 
+    five_used, week_used = _bucket_utilization(five_hour), _bucket_utilization(seven_day)
     return ClaudeUsage(
-        five_hour_used_percent=_bucket_utilization(five_hour),
-        five_hour_reset_seconds=_reset_seconds(
-            five_hour.get("resets_at") if five_hour else None,
-            now,
-        ),
-        seven_day_used_percent=_bucket_utilization(seven_day),
-        seven_day_reset_seconds=_reset_seconds(
-            seven_day.get("resets_at") if seven_day else None,
-            now,
-        ),
+        # 두 한도 모두 값이 없으면 오류로 보고 이전 정상 값을 보존한다.
+        error="한도 데이터 없음" if five_used is None and week_used is None else None,
+        five_hour_used_percent=five_used,
+        five_hour_reset_seconds=_reset_seconds(five_reset, now),
+        seven_day_used_percent=week_used,
+        seven_day_reset_seconds=_reset_seconds(seven_reset, now),
         fetched_at=now,
+        five_hour_resets_at=five_reset,
+        seven_day_resets_at=seven_reset,
     )
+
+
+def _error(now: datetime, message: str) -> ClaudeUsage:
+    return ClaudeUsage(None, 0, None, 0, fetched_at=now, error=message)
+
+
+def _status_message(status: int | str) -> str:
+    if status in (401, 403):
+        return f"인증 만료 ({status}): 터미널에서 claude를 한 번 실행하면 토큰이 갱신됩니다"
+    if status == 429:
+        return "요청이 많아 잠시 제한됨 (429): 자동으로 다시 시도합니다"
+    return f"Claude 서버 오류 ({status})"
 
 
 class ClaudeFetcher:
     def fetch(self) -> ClaudeUsage:
         now = datetime.now(timezone.utc)
-        token = load_access_token()
+        lookup = find_access_token()
+        token = lookup.token
         if not token:
-            return ClaudeUsage(
-                five_hour_used_percent=0,
-                five_hour_reset_seconds=0,
-                seven_day_used_percent=0,
-                seven_day_reset_seconds=0,
-                fetched_at=now,
-                error="Claude Code 로그인 필요: `claude login` 실행",
-            )
+            if lookup.problem:
+                return _error(now, lookup.problem)
+            return _error(now, f"로그인 필요: {LOGIN_HINT}")
 
         headers = {
             "Authorization": f"Bearer {token}",
@@ -90,21 +235,13 @@ class ClaudeFetcher:
                 response.raise_for_status()
                 return parse_claude_usage(response.json())
         except httpx.HTTPStatusError as exc:
-            status = exc.response.status_code if exc.response else "unknown"
-            return ClaudeUsage(
-                five_hour_used_percent=0,
-                five_hour_reset_seconds=0,
-                seven_day_used_percent=0,
-                seven_day_reset_seconds=0,
-                fetched_at=now,
-                error=f"Claude 인증 만료 또는 조회 오류 ({status})",
-            )
+            status = exc.response.status_code if exc.response is not None else "unknown"
+            return _error(now, _status_message(status))
+        except (ValueError, TypeError, AttributeError):
+            return _error(now, "Claude 응답 형식을 읽을 수 없음")
+        except httpx.TimeoutException:
+            return _error(now, "응답 시간 초과: 네트워크를 확인하세요")
+        except httpx.RequestError:
+            return _error(now, "네트워크 연결 실패")
         except Exception as exc:  # noqa: BLE001
-            return ClaudeUsage(
-                five_hour_used_percent=0,
-                five_hour_reset_seconds=0,
-                seven_day_used_percent=0,
-                seven_day_reset_seconds=0,
-                fetched_at=now,
-                error=f"Claude 조회 실패: {exc}",
-            )
+            return _error(now, f"조회 실패: {type(exc).__name__}")
