@@ -22,6 +22,11 @@ CODEX_PLAN_LABELS = {
 }
 
 
+_FIVE_HOUR_MINUTES = 5 * 60
+_WEEK_MINUTES = 7 * 24 * 60
+_DURATION_TOLERANCE = 0.05  # 공식 Codex 클라이언트와 같은 ±5%
+
+
 def format_plan_label(plan_type: str | None) -> str:
     if not plan_type:
         return "Codex"
@@ -29,6 +34,33 @@ def format_plan_label(plan_type: str | None) -> str:
         plan_type,
         plan_type.replace("_", " ").title(),
     )
+
+
+def _is_duration(minutes: object, expected: int) -> bool:
+    if isinstance(minutes, bool) or not isinstance(minutes, (int, float)):
+        return False
+    return abs(minutes - expected) <= expected * _DURATION_TOLERANCE
+
+
+def _assign_windows(primary: dict | None, secondary: dict | None) -> tuple[dict | None, dict | None]:
+    """(5시간, 주간). windowDurationMins로 배정하고, 필드가 없을 때만 위치로 추정한다.
+    모르는 기간은 어느 쪽으로도 꾸미지 않는다. 추정은 기간이 명시된 창을 밀어내지 않는다."""
+    assigned: list[dict | None] = [None, None]
+    guessed: list[tuple[int, dict]] = []
+    for position, bucket in enumerate((primary, secondary)):
+        if bucket is None:
+            continue
+        minutes = bucket.get("windowDurationMins")
+        if minutes is None:
+            guessed.append((position, bucket))
+            continue
+        for slot, expected in enumerate((_FIVE_HOUR_MINUTES, _WEEK_MINUTES)):
+            if _is_duration(minutes, expected) and assigned[slot] is None:
+                assigned[slot] = bucket
+    for position, bucket in guessed:
+        if assigned[position] is None:
+            assigned[position] = bucket
+    return assigned[0], assigned[1]
 
 
 def parse_codex_rate_limits(data: dict) -> CodexUsage:
@@ -40,8 +72,7 @@ def parse_codex_rate_limits(data: dict) -> CodexUsage:
         value = rate_limits.get(name)
         return value if isinstance(value, dict) and value else None
 
-    primary = bucket("primary")
-    secondary = bucket("secondary")
+    five_hour, seven_day = _assign_windows(bucket("primary"), bucket("secondary"))
     now = datetime.now(timezone.utc)
 
     def used_percent(b: dict | None) -> float | None:
@@ -54,9 +85,9 @@ def parse_codex_rate_limits(data: dict) -> CodexUsage:
     def reset_seconds(at: datetime | None) -> int:
         return max(0, int((at - now).total_seconds())) if at else 0
 
-    five_reset, week_reset = resets_at(primary), resets_at(secondary)
+    five_reset, week_reset = resets_at(five_hour), resets_at(seven_day)
     plan = rate_limits.get("planType")
-    five_used, week_used = used_percent(primary), used_percent(secondary)
+    five_used, week_used = used_percent(five_hour), used_percent(seven_day)
     return CodexUsage(
         five_hour_used_percent=five_used,
         five_hour_reset_seconds=reset_seconds(five_reset),

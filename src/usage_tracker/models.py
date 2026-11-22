@@ -64,6 +64,7 @@ class ClaudeUsage:
     seven_day_used_percent: float | None
     seven_day_reset_seconds: int
     fetched_at: datetime
+    plan_type: str | None = None
     error: str | None = None
     five_hour_resets_at: datetime | None = None
     seven_day_resets_at: datetime | None = None
@@ -98,6 +99,16 @@ class UsageWindow:
 
     def is_current(self, now: datetime | None) -> bool:
         return self.has_data and not self.is_expired(now)
+
+
+def display_percent(value: float) -> int:
+    """표시용 정수(내림). 반올림하면 99.6이 100%로, 79.6이 80%로 보여 판정(소진·경고·위험)과 어긋난다."""
+    return math.floor(value)
+
+
+def display_remaining(used: float) -> int:
+    """표시된 사용률과 합쳐 100이 되게 한다."""
+    return max(100 - display_percent(used), 0)
 
 
 def clean_percent(value: object) -> float | None:
@@ -174,3 +185,23 @@ def binding_window(usage: Usage, now: datetime | None = None) -> UsageWindow | N
         if best is None or window.used_percent >= best.used_percent:  # type: ignore[operator]
             best = window
     return best
+
+
+@dataclass(frozen=True)
+class LimitBlock:
+    windows: tuple[UsageWindow, ...]  # 지금 소진된 한도
+    resets_at: datetime | None  # 모두 풀리는 시각. 하나라도 모르면 None
+
+    @property
+    def label(self) -> str:
+        return "·".join(window.label for window in self.windows)
+
+
+def limit_block(usage: Usage, now: datetime) -> LimitBlock | None:
+    """지금 막혀 있으면 언제 다시 쓸 수 있는지. 소진된 현재 창 중 가장 늦은 리셋이다.
+    카드·텍스트 메뉴·메뉴바·툴팁·알림이 모두 이 판단만 쓴다."""
+    windows = tuple(w for w in usage_windows(usage) if w.is_current(now) and w.used_percent >= 100)
+    if not windows:
+        return None
+    resets = [w.resets_at for w in windows]
+    return LimitBlock(windows, None if None in resets else max(resets))

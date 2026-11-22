@@ -132,7 +132,7 @@ def test_exhausted_limit_is_highlighted_with_reset():
     store = store_with(codex=codex(30, 100))
     alerts = [l for l in build_menu_lines(store, NOW, T, 60) if l.kind == "alert"]
     assert len(alerts) == 1
-    assert alerts[0].text.startswith("⛔ 주간 한도 소진 — 5일 후 리셋")
+    assert alerts[0].text.startswith("⛔ 주간 한도 소진 — 5일 후 다시 사용 가능")
     assert alerts[0].level == StatusLevel.RED
 
 

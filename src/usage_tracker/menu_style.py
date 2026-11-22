@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import os
+from contextlib import contextmanager
 
 import rumps
 from AppKit import (
@@ -12,6 +12,7 @@ from AppKit import (
     NSMutableAttributedString,
 )
 
+from usage_tracker.icon_image import normalized_icon
 from usage_tracker.icons import service_icon_path
 from usage_tracker.models import StatusLevel
 from usage_tracker.popover import MenuLine
@@ -65,9 +66,9 @@ def _text_item(line: MenuLine) -> rumps.MenuItem:
     _append(result, line.text, font, color)
     item = _item_with_title(line.text, result)
     if line.kind == "header" and line.service:
-        icon = service_icon_path(line.service)
-        if icon and os.path.isfile(icon):
-            item.set_icon(icon, dimensions=(MENU_ICON_SIZE, MENU_ICON_SIZE))
+        icon = normalized_icon(service_icon_path(line.service), MENU_ICON_SIZE)
+        if icon is not None:
+            item._menuitem.setImage_(icon)
     return item
 
 
@@ -101,8 +102,10 @@ def menu_item_for_line(line: MenuLine) -> rumps.MenuItem | None:
 
 def view_menu_item(view) -> rumps.MenuItem:
     """커스텀 NSView를 담은 정보 항목(클릭 동작 없음)."""
-    item = rumps.MenuItem("info", callback=None)
+    # 뷰가 있어도 제목은 메뉴 폭 계산에 들어가므로 비워 두고, 요약은 접근성 라벨로만 준다.
+    item = rumps.MenuItem("", callback=None)
     item._menuitem.setView_(view)
+    item._menuitem.setAccessibilityLabel_(view.accessibilityLabel())
     return item
 
 
@@ -110,6 +113,20 @@ def _callback_registry() -> dict:
     from rumps.rumps import NSApp
 
     return NSApp._ns_to_py_and_callback
+
+
+@contextmanager
+def discard_items_on_error():
+    """블록이 실패하면 그 안에서 만든 MenuItem의 전역 등록을 지운다.
+    메뉴에 들어가지 못한 항목은 set_menu_items의 정리 대상이 되지 않는다."""
+    registry = _callback_registry()
+    before = set(registry)
+    try:
+        yield
+    except BaseException:
+        for created in [nsitem for nsitem in registry if nsitem not in before]:
+            registry.pop(created, None)
+        raise
 
 
 def set_menu_items(menu, items: list[tuple[str, rumps.MenuItem | None]]) -> None:

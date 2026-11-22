@@ -1,45 +1,36 @@
 from __future__ import annotations
 
+import math
+
 from AppKit import (
     NSAttributedString,
     NSColor,
     NSFont,
     NSFontAttributeName,
     NSForegroundColorAttributeName,
+    NSKernAttributeName,
     NSMutableAttributedString,
     NSTextAttachment,
 )
 
+from usage_tracker.icon_image import normalized_icon
 from usage_tracker.icons import service_icon_path
 from usage_tracker.menu_style import level_color
 from usage_tracker.models import StatusLevel
 from usage_tracker.popover import MenubarEntry, menubar_fallback_title
 
-ICON_SIZE = 14.0
+ICON_SIZE = 13.0
+ICON_BASELINE_OFFSET = -2.0  # 13pt와 함께 숫자의 세로 중심·정수 픽셀에 맞는다
 
 FALLBACK_GLYPHS = {"claude": "◇", "codex": "◈"}
 
-_icon_cache: dict[str, object] = {}
-
-
-def _scaled_icon(path: str):
-    from AppKit import NSImage
-
-    image = _icon_cache.get(path)
-    if image is None:
-        image = NSImage.alloc().initByReferencingFile_(path)
-        image.setScalesWhenResized_(True)
-        image.setSize_((ICON_SIZE, ICON_SIZE))
-        _icon_cache[path] = image
-    return image
-
 
 def _icon_attachment(service: str) -> NSAttributedString:
-    path = service_icon_path(service)
-    if path:
+    image = normalized_icon(service_icon_path(service), ICON_SIZE)
+    if image is not None:
         attachment = NSTextAttachment.alloc().init()
-        attachment.setImage_(_scaled_icon(path))
-        attachment.setBounds_(((0, -3), (ICON_SIZE, ICON_SIZE)))
+        attachment.setImage_(image)
+        attachment.setBounds_(((0, ICON_BASELINE_OFFSET), (ICON_SIZE, ICON_SIZE)))
         return NSAttributedString.attributedStringWithAttachment_(attachment)
     return NSAttributedString.alloc().initWithString_(FALLBACK_GLYPHS.get(service, "•"))
 
@@ -62,7 +53,11 @@ def build_menubar_attributed_title(entries: list[MenubarEntry]) -> NSMutableAttr
         attributes = {NSFontAttributeName: font}
         if color is not None:
             attributes[NSForegroundColorAttributeName] = color
-        result.appendAttributedString_(NSAttributedString.alloc().initWithString_attributes_(text, attributes))
+        run = NSMutableAttributedString.alloc().initWithString_attributes_(text, attributes)
+        # 글자 폭의 소수점을 마지막 글자 뒤에서 올림해, 다음 아이콘이 픽셀 경계에 놓이게 한다.
+        width = run.size().width
+        run.addAttribute_value_range_(NSKernAttributeName, math.ceil(width) - width, (run.length() - 1, 1))
+        result.appendAttributedString_(run)
 
     for index, entry in enumerate(entries):
         if index > 0:

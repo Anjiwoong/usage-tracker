@@ -12,19 +12,22 @@ from usage_tracker.alerts import Alert, AlertService
 from usage_tracker.claude_fetcher import ClaudeFetcher
 from usage_tracker.codex_fetcher import CodexFetcher
 from usage_tracker.config import load_config
-from usage_tracker.menu_style import menu_item_for_line, set_menu_items, view_menu_item
+from usage_tracker.menu_style import discard_items_on_error, menu_item_for_line, set_menu_items, view_menu_item
 from usage_tracker.menu_views import footer_view, note_view, service_card_view, symbol_image
 from usage_tracker.menubar_display import apply_menubar_display
-from usage_tracker.models import Usage
+from usage_tracker.models import Usage, display_percent
 from usage_tracker.notifier import Notifier
 from usage_tracker.popover import (
     CardNote,
     build_menu_lines,
     build_service_card,
     footer_text,
+    format_local_datetime,
+    format_recovery,
     format_reset,
     menubar_entries,
     menubar_tooltip,
+    safe_service_lines,
     utcnow,
 )
 from usage_tracker.refresh import RefreshCoordinator
@@ -45,14 +48,20 @@ def stale_after_for(poll_interval: int) -> timedelta:
 
 def alert_text(alert: Alert, now) -> tuple[str, str]:
     name = f"{alert.service_name} {alert.window_label}"
+    current = f"현재 {display_percent(alert.percent)}% 사용"
     if alert.kind == "reset":
-        return f"{name} 한도 리셋 — 다시 사용 가능", f"현재 {alert.percent:.0f}% 사용"
+        return f"{name} 한도 리셋 — 다시 사용 가능", current
     if alert.threshold >= 100:
         title = f"{name} 한도 소진"
     else:
         title = f"{name} 사용량 {alert.threshold}% 도달"
-    message = f"현재 {alert.percent:.0f}% 사용 · {format_reset(alert.resets_at, now)}"
-    return title, message
+    if alert.block is None:
+        when = format_reset(alert.resets_at, now)
+    else:
+        when = format_recovery(alert.block, now)
+        if alert.block.resets_at is not None:
+            when += f" · {format_local_datetime(alert.block.resets_at, now)}"
+    return title, f"{current} · {when}"
 
 
 class _MenuTracker(NSObject):
@@ -148,7 +157,10 @@ class UsageTrackerApp(rumps.App):
         try:
             self.state.update_all(results, at=utcnow())
             for service, usage in results.items():
-                self.alerts.check(service, usage)
+                try:
+                    self.alerts.check(service, usage)
+                except Exception as exc:  # noqa: BLE001 — 한 서비스의 이상 값이 다른 서비스 알림을 막지 않게
+                    print(f"[usage-tracker] {service} 알림 처리 실패: {exc!r}", file=sys.stderr)
         finally:
             self._render()
 
@@ -179,6 +191,10 @@ class UsageTrackerApp(rumps.App):
         )
         if self._menu_open:
             self._menu_pending = True  # 닫힐 때 반영
+            if not refreshing and self._refresh_item.title != REFRESH_TITLE:
+                # 끝난 조회만 바로 알린다. 시작까지 반영하면 가리키던 항목이 꺼져 강조가 튄다.
+                self._update_refresh_item(False)
+                self.menu._menu.update()  # 열려 있어도 활성 상태를 다시 계산(재구성은 없음)
         else:
             self._render_menu(now, refreshing)
 
@@ -194,14 +210,13 @@ class UsageTrackerApp(rumps.App):
 
     def _render_menu(self, now, refreshing: bool) -> None:
         try:
-            items = self._card_items(now, refreshing)
+            with discard_items_on_error():
+                items = self._card_items(now, refreshing)
         except Exception as exc:  # noqa: BLE001 — 카드 뷰가 실패하면 텍스트 메뉴로
             print(f"[usage-tracker] 카드 메뉴 생성 실패, 텍스트로 표시: {exc!r}", file=sys.stderr)
             items = self._text_items(now, refreshing)
 
-        self._refresh_item.title = REFRESHING_TITLE if refreshing else REFRESH_TITLE
-        # NSMenu 자동 활성화 규칙상 action이 없으면 비활성(회색)으로 보인다.
-        self._refresh_item.set_callback(None if refreshing else self.refresh_now)
+        self._update_refresh_item(refreshing)
         items += [
             ("refresh", self._refresh_item),
             ("test-notification", self._test_item),
@@ -216,8 +231,7 @@ class UsageTrackerApp(rumps.App):
         for state in self.state.services():
             if items:
                 items.append((f"sep-{state.service}", None))
-            card = build_service_card(state, now, self.thresholds, self.state.stale_after)
-            items.append((f"card-{state.service}", view_menu_item(service_card_view(card))))
+            items += self._service_items(state, now)
         items.append(("sep-footer", None))
         if self.notifier.last_error:
             note = CardNote("error", "알림 사용 불가 — README의 알림 설정 참고")
@@ -225,6 +239,23 @@ class UsageTrackerApp(rumps.App):
         footer = footer_text(self.state, now, self.config.poll_interval_seconds, refreshing)
         items.append(("footer", view_menu_item(footer_view(footer))))
         return items
+
+    def _service_items(self, state, now) -> list[tuple[str, rumps.MenuItem | None]]:
+        """한 서비스의 카드가 실패하면 그 서비스만 텍스트 줄로 바꾼다."""
+        stale_after = self.state.stale_after
+        try:
+            with discard_items_on_error():
+                card = build_service_card(state, now, self.thresholds, stale_after)
+                return [(f"card-{state.service}", view_menu_item(service_card_view(card)))]
+        except Exception as exc:  # noqa: BLE001
+            print(f"[usage-tracker] {state.service} 카드 생성 실패, 텍스트로 표시: {exc!r}", file=sys.stderr)
+        lines = safe_service_lines(state, now, self.thresholds, stale_after)
+        return [(f"line-{state.service}-{index}", menu_item_for_line(line)) for index, line in enumerate(lines)]
+
+    def _update_refresh_item(self, refreshing: bool) -> None:
+        self._refresh_item.title = REFRESHING_TITLE if refreshing else REFRESH_TITLE
+        # NSMenu 자동 활성화 규칙상 action이 없으면 비활성(회색)으로 보인다.
+        self._refresh_item.set_callback(None if refreshing else self.refresh_now)
 
     def _text_items(self, now, refreshing: bool) -> list[tuple[str, rumps.MenuItem | None]]:
         lines = build_menu_lines(

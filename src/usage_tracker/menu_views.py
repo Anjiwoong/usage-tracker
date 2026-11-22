@@ -6,9 +6,9 @@
 
 from __future__ import annotations
 
-import os
-
 from AppKit import (
+    NSAccessibilityGroupRole,
+    NSAccessibilityStaticTextRole,
     NSBezierPath,
     NSColor,
     NSFont,
@@ -28,8 +28,9 @@ from AppKit import (
     NSView,
 )
 
+from usage_tracker.icon_image import normalized_icon
 from usage_tracker.icons import service_icon_path
-from usage_tracker.models import StatusLevel
+from usage_tracker.models import StatusLevel, display_percent, display_remaining
 from usage_tracker.popover import CardNote, CardRow, ServiceCard
 from usage_tracker.state import ServiceStatus
 
@@ -113,11 +114,18 @@ def _wrapping_label(text: str, font: NSFont, color: NSColor, x: float, y: float,
     return field
 
 
+def _decorative(view: NSImageView) -> None:
+    """장식 이미지는 접근성 트리에서 뺀다(실제 요소는 뷰가 아니라 셀)."""
+    view.setAccessibilityElement_(False)
+    view.cell().setAccessibilityElement_(False)
+
+
 def _symbol(name: str, tint: NSColor, frame) -> NSImageView | None:
     image = NSImage.imageWithSystemSymbolName_accessibilityDescription_(name, None)
     if image is None:
         return None
     view = NSImageView.imageViewWithImage_(image)
+    _decorative(view)
     view.setContentTintColor_(tint)
     view.setImageScaling_(NSImageScaleProportionallyUpOrDown)
     view.setFrame_(frame)
@@ -138,12 +146,12 @@ BADGE_COLORS = {
 
 def _add_header(root: NSView, card: ServiceCard, y: float, width: float) -> float:
     x = PAD_X
-    icon_path = service_icon_path(card.service)
-    if icon_path and os.path.isfile(icon_path):
-        image = NSImage.alloc().initByReferencingFile_(icon_path)
+    image = normalized_icon(service_icon_path(card.service), ICON)
+    if image is not None:
         icon = NSImageView.imageViewWithImage_(image)
         icon.setImageScaling_(NSImageScaleProportionallyUpOrDown)
-        icon.setFrame_(NSMakeRect(x, y, ICON, ICON))
+        icon.setFrame_(NSMakeRect(x, y - 1, ICON, ICON))  # 이름 글자의 세로 중심
+        _decorative(icon)
         root.addSubview_(icon)
         x += ICON + 7
 
@@ -153,12 +161,7 @@ def _add_header(root: NSView, card: ServiceCard, y: float, width: float) -> floa
     name.setFrame_(NSMakeRect(x, y, name_width, ICON))
     root.addSubview_(name)
     x += name_width + 4
-    if card.plan:
-        plan_font = NSFont.systemFontOfSize_weight_(12, NSFontWeightRegular)
-        root.addSubview_(
-            _label(card.plan, plan_font, NSColor.secondaryLabelColor(), NSMakeRect(x, y + 1, 90, ICON - 1))
-        )
-
+    plan_end = width - PAD_X
     if card.badge:
         tint = BADGE_COLORS.get(card.status, lambda: NSColor.secondaryLabelColor())()
         attributed = NSAttributedString.alloc().initWithString_attributes_(
@@ -172,7 +175,16 @@ def _add_header(root: NSView, card: ServiceCard, y: float, width: float) -> floa
         badge = _BadgeView.alloc().initWithFrame_(NSMakeRect(width - PAD_X - badge_width, y + 1, badge_width, 16))
         badge.tint = tint
         badge.attributed = attributed
+        badge.setAccessibilityElement_(True)
+        badge.setAccessibilityRole_(NSAccessibilityStaticTextRole)
+        badge.setAccessibilityLabel_(card.badge)
+        badge.setAccessibilityValue_(card.badge)
         root.addSubview_(badge)
+        plan_end = badge.frame().origin.x - 6
+    if card.plan:
+        plan_font = NSFont.systemFontOfSize_weight_(12, NSFontWeightRegular)
+        plan_frame = NSMakeRect(x, y + 1, max(plan_end - x, 0), ICON - 1)
+        root.addSubview_(_label(card.plan, plan_font, NSColor.secondaryLabelColor(), plan_frame))
     return y + ICON + 10
 
 
@@ -196,7 +208,7 @@ def _add_row(root: NSView, row: CardRow, y: float, width: float, dimmed: bool) -
     else:
         value_color = NSColor.labelColor()
     root.addSubview_(
-        _label(f"{row.percent:.0f}% 사용", _mono(13, NSFontWeightSemibold), value_color,
+        _label(f"{display_percent(row.percent)}% 사용", _mono(13, NSFontWeightSemibold), value_color,
                NSMakeRect(PAD_X + 60, y - 1, inner - 60, 17), right=True)
     )
     y += 19
@@ -208,7 +220,7 @@ def _add_row(root: NSView, row: CardRow, y: float, width: float, dimmed: bool) -
     y += BAR_HEIGHT + 5
 
     small = NSFont.systemFontOfSize_(11)
-    remaining = f"{row.remaining:.0f}% 남음" if row.remaining is not None else ""
+    remaining = f"{display_remaining(row.percent)}% 남음" if row.percent is not None else ""
     root.addSubview_(_label(row.detail, small, secondary, NSMakeRect(PAD_X, y, inner - 64, 14)))
     root.addSubview_(_label(remaining, _mono(11, NSFontWeightRegular), secondary,
                             NSMakeRect(width - PAD_X - 64, y, 64, 14), right=True))
@@ -261,6 +273,8 @@ def service_card_view(card: ServiceCard, width: float = CARD_WIDTH) -> NSView:
     if not card.rows and not card.notes:
         y += 2
     root.setFrameSize_((width, y + 2))
+    root.setAccessibilityElement_(True)  # 없으면 트리에서 빠져 요약이 읽히지 않는다
+    root.setAccessibilityRole_(NSAccessibilityGroupRole)
     root.setAccessibilityLabel_(_accessibility_text(card))
     return root
 
@@ -271,6 +285,7 @@ def footer_view(text: str, width: float = CARD_WIDTH) -> NSView:
         _label(text, NSFont.systemFontOfSize_(11), NSColor.tertiaryLabelColor(),
                NSMakeRect(PAD_X, 4, width - PAD_X * 2, 14))
     )
+    root.setAccessibilityLabel_(text)
     return root
 
 
@@ -280,7 +295,8 @@ def _accessibility_text(card: ServiceCard) -> str:
         parts.append(card.badge)
     for row in card.rows:
         if row.kind == "value":
-            parts.append(f"{row.label} {row.percent:.0f}% 사용, {row.remaining:.0f}% 남음, {row.detail}")
+            used, left = display_percent(row.percent), display_remaining(row.percent)
+            parts.append(f"{row.label} {used}% 사용, {left}% 남음, {row.detail}")
         else:
             parts.append(f"{row.label} {row.detail}")
     parts.extend(note.text for note in card.notes)
@@ -292,6 +308,7 @@ def note_view(note: CardNote, width: float = CARD_WIDTH) -> NSView:
     root = _FlippedView.alloc().initWithFrame_(NSMakeRect(0, 0, width, 10))
     y = _add_note(root, note, 4.0, width)
     root.setFrameSize_((width, y + 2))
+    root.setAccessibilityLabel_(note.text)
     return root
 
 

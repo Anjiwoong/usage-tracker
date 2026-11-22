@@ -10,7 +10,8 @@ def test_bundled_claude_icon_exists():
     assert BUNDLED_CLAUDE_ICON.is_file()
 
 
-def test_claude_icon_path_uses_bundled_fallback():
+def test_claude_icon_path_uses_bundled_fallback(monkeypatch):
+    monkeypatch.setattr("usage_tracker.icons.os.path.isfile", lambda path: path == str(BUNDLED_CLAUDE_ICON))
     assert claude_icon_path() is not None
     assert claude_icon_path().endswith("claude.png")
 

@@ -15,6 +15,7 @@ def claude(
     five_reset: datetime | None = None,
     week_reset: datetime | None = None,
     error: str | None = None,
+    plan_type: str | None = None,
 ) -> ClaudeUsage:
     five_reset = five_reset or at + timedelta(hours=2)
     week_reset = week_reset or at + timedelta(days=4)
@@ -25,6 +26,7 @@ def claude(
         seven_day_reset_seconds=int((week_reset - at).total_seconds()),
         fetched_at=at,
         error=error,
+        plan_type=plan_type,
         five_hour_resets_at=five_reset,
         seven_day_resets_at=week_reset,
     )

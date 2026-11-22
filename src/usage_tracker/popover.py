@@ -6,15 +6,22 @@ import math
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
+from usage_tracker.claude_fetcher import format_claude_plan
 from usage_tracker.codex_fetcher import format_plan_label
 from usage_tracker.models import (
     SERVICE_NAMES,
     SEVEN_DAY,
+    ClaudeUsage,
     CodexUsage,
+    LimitBlock,
     StatusLevel,
     Thresholds,
+    Usage,
     UsageWindow,
     binding_window,
+    display_percent,
+    display_remaining,
+    limit_block,
     usage_windows,
 )
 from usage_tracker.state import ServiceState, ServiceStatus, StateStore
@@ -86,10 +93,18 @@ def format_reset(resets_at: datetime | None, now: datetime) -> str:
     return f"{format_duration(remaining)} 후 리셋 · {format_local_datetime(resets_at, now)}"
 
 
+def format_recovery(block: LimitBlock, now: datetime) -> str:
+    if block.resets_at is None:
+        return "재사용 시각 알 수 없음"
+    return f"{format_duration(int((block.resets_at - now).total_seconds()))} 후 다시 사용 가능"
+
+
 def progress_bar_parts(percent: float, width: int = BAR_WIDTH) -> tuple[str, str]:
     if not math.isfinite(percent):
         percent = 0.0
     filled_count = round(min(max(percent, 0), 100) / 100 * width)
+    if percent < 100:
+        filled_count = min(filled_count, width - 1)  # 가득 찬 막대는 소진일 때만
     return FILLED_CHAR * filled_count, EMPTY_CHAR * (width - filled_count)
 
 
@@ -98,8 +113,8 @@ def progress_bar(percent: float, width: int = BAR_WIDTH) -> str:
     return filled + empty
 
 
-def _pct(value: float) -> str:
-    return f"{value:.0f}%".rjust(4, FIGURE_SPACE)
+def _pct(value: int) -> str:
+    return f"{value}%".rjust(4, FIGURE_SPACE)
 
 
 # ---------------------------------------------------------------- 메뉴 줄
@@ -129,12 +144,18 @@ STATUS_SUFFIX = {
 }
 
 
+def plan_label(usage: Usage | None) -> str | None:
+    if isinstance(usage, ClaudeUsage):
+        return format_claude_plan(usage.plan_type)
+    if isinstance(usage, CodexUsage) and usage.plan_type:
+        return format_plan_label(usage.plan_type)
+    return None
+
+
 def service_title(state: ServiceState) -> str:
     name = SERVICE_NAMES[state.service]
-    usage = state.last_good
-    if isinstance(usage, CodexUsage) and usage.plan_type:
-        return f"{name} {format_plan_label(usage.plan_type)}"
-    return name
+    plan = plan_label(state.last_good)
+    return f"{name} {plan}" if plan else name
 
 
 def metric_line(
@@ -153,8 +174,8 @@ def metric_line(
         return MenuLine("info", f"{label}   리셋됨 · 새 값 대기", service=service, dimmed=True)
     used = window.used_percent
     filled, empty = progress_bar_parts(used)
-    prefix = f"{label}  {_pct(used)} 사용  "
-    suffix = f"  {_pct(window.remaining_percent or 0)} 남음"
+    prefix = f"{label}  {_pct(display_percent(used))} 사용  "
+    suffix = f"  {_pct(display_remaining(used))} 남음"
     return MenuLine(
         "metric",
         prefix + filled + empty + suffix,
@@ -172,12 +193,11 @@ def limit_alert_line(state: ServiceState, thresholds: Thresholds, now: datetime)
     usage = state.last_good
     if usage is None:
         return None
-    five, week = usage_windows(usage)
-    exhausted = [w for w in (week, five) if w.is_current(now) and w.used_percent >= 100]  # type: ignore[operator]
-    if exhausted:
-        window = exhausted[0]
-        when = format_reset(window.resets_at, now)
-        return MenuLine("alert", f"⛔ {window.label} 한도 소진 — {when}", service=state.service, level=StatusLevel.RED)
+    block = limit_block(usage, now)
+    if block is not None:
+        text = f"⛔ {block.label} 한도 소진 — {format_recovery(block, now)}"
+        return MenuLine("alert", text, service=state.service, level=StatusLevel.RED)
+    five, _week = usage_windows(usage)
     binding = binding_window(usage, now)
     if (
         binding is not None
@@ -234,7 +254,7 @@ def build_service_lines(
     return lines
 
 
-def _safe_service_lines(state, now, thresholds, stale_after) -> list[MenuLine]:
+def safe_service_lines(state, now, thresholds, stale_after) -> list[MenuLine]:
     try:
         return build_service_lines(state, now, thresholds, stale_after)
     except Exception:  # noqa: BLE001 — 한 서비스의 이상 데이터가 메뉴 전체를 깨지 않게
@@ -284,18 +304,6 @@ class ServiceCard:
     notes: tuple[CardNote, ...]
 
 
-def _card_alert_text(usage, now: datetime) -> str | None:
-    """카드용 소진 문구. 리셋 시각은 바로 위 줄에 있으니 '다시 사용까지 남은 시간'만 쓴다."""
-    five, week = usage_windows(usage)
-    for window in (week, five):
-        if window.is_current(now) and window.used_percent >= 100:  # type: ignore[operator]
-            if window.resets_at is None:
-                return f"{window.label} 한도 소진"
-            remaining = int((window.resets_at - now).total_seconds())
-            return f"{window.label} 한도 소진 · {format_duration(remaining)} 후 다시 사용 가능"
-    return None
-
-
 def _strip_symbol(text: str) -> str:
     return text.split(" ", 1)[1] if text[:1] in ("⚠", "⛔") and " " in text else text
 
@@ -310,7 +318,7 @@ def build_service_card(
     status = state.status(now, stale_after)
     dimmed = status in (ServiceStatus.ERROR, ServiceStatus.STALE)
     usage = state.last_good
-    plan = format_plan_label(usage.plan_type) if isinstance(usage, CodexUsage) and usage.plan_type else None
+    plan = plan_label(usage)
 
     rows: list[CardRow] = []
     notes: list[CardNote] = []
@@ -333,7 +341,12 @@ def build_service_card(
                 )
         alert = limit_alert_line(state, thresholds, now)
         if alert is not None:
-            notes.append(CardNote("alert", _card_alert_text(usage, now) or _strip_symbol(alert.text), alert.level))
+            block = limit_block(usage, now)
+            if block is not None:
+                text = f"{block.label} 한도 소진 · {format_recovery(block, now)}"
+            else:
+                text = _strip_symbol(alert.text)
+            notes.append(CardNote("alert", text, alert.level))
     if state.last_error:
         notes.append(CardNote("error", state.last_error))
     if dimmed and state.last_success_at is not None:
@@ -380,7 +393,7 @@ def build_menu_lines(
     for state in store.services():
         if lines:
             lines.append(SEPARATOR)
-        lines.extend(_safe_service_lines(state, now, thresholds, store.stale_after))
+        lines.extend(safe_service_lines(state, now, thresholds, store.stale_after))
     lines.append(SEPARATOR)
     if notification_error:
         lines.append(MenuLine("error", "⚠ 알림 사용 불가 — README의 알림 설정 참고"))
@@ -417,9 +430,10 @@ def menubar_entry(state: ServiceState, now: datetime, thresholds: Thresholds, st
         # 데이터가 없거나 모든 한도가 리셋되어 새 값을 기다리는 중
         return MenubarEntry(state.service, "—", None, True)
     used = window.used_percent or 0.0
-    text = f"{used:.0f}%"
-    if used >= 100 and window.resets_at is not None:
-        text = f"⛔{format_short_countdown(int((window.resets_at - now).total_seconds()))}"
+    text = f"{display_percent(used)}%"
+    block = limit_block(state.last_good, now)  # type: ignore[arg-type]
+    if block is not None and block.resets_at is not None:
+        text = f"⛔{format_short_countdown(int((block.resets_at - now).total_seconds()))}"
     return MenubarEntry(
         state.service,
         text,
@@ -459,14 +473,15 @@ def _window_summary(window: UsageWindow, now: datetime | None = None) -> str:
         return f"{window.label} 데이터 없음"
     if window.is_expired(now):
         return f"{window.label} 리셋됨(새 값 대기)"
-    text = f"{window.label} {window.used_percent:.0f}% 사용({window.remaining_percent:.0f}% 남음)"
+    used = window.used_percent
+    text = f"{window.label} {display_percent(used)}% 사용({display_remaining(used)}% 남음)"
     if window.used_percent >= 100 and now is not None:
         text += f" 한도 소진, {format_reset(window.resets_at, now)}"
     return text
 
 
 def service_summary(state: ServiceState, now: datetime, stale_after: timedelta) -> str:
-    name = SERVICE_NAMES[state.service]
+    name = service_title(state)
     status = state.status(now, stale_after)
     if status == ServiceStatus.LOADING:
         return f"{name}: 조회 중"
@@ -474,6 +489,9 @@ def service_summary(state: ServiceState, now: datetime, stale_after: timedelta) 
         return f"{name}: 조회 실패 — {state.last_error}"
     parts = ", ".join(_window_summary(w, now) for w in usage_windows(state.last_good))  # type: ignore[arg-type]
     text = f"{name}: {parts}"
+    block = limit_block(state.last_good, now)  # type: ignore[arg-type]
+    if block is not None:
+        text += f" — {format_recovery(block, now)}"
     if status in (ServiceStatus.ERROR, ServiceStatus.STALE):
         success = state.last_success_at
         text += f" — {STATUS_SUFFIX[status]}, {format_ago(success, now)} 정상 조회"  # type: ignore[arg-type]
@@ -487,7 +505,7 @@ def menubar_tooltip(store: StateStore, now: datetime, refreshing: bool = False) 
             lines.append(service_summary(state, now, store.stale_after))
         except Exception:  # noqa: BLE001
             lines.append(f"{SERVICE_NAMES[state.service]}: 표시 오류")
-    lines.append("메뉴바 숫자: 5시간·주간 중 더 높은 사용률 (⛔는 한도 소진, 리셋까지 남은 시간)")
+    lines.append("메뉴바 숫자: 5시간·주간 중 더 높은 사용률 (⛔는 한도 소진, 다시 쓸 수 있을 때까지 남은 시간)")
     if refreshing:
         lines.append("새로고침 중…")
     return "\n".join(lines)

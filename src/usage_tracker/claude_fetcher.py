@@ -7,7 +7,7 @@ import re
 import subprocess
 import sys
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -26,7 +26,24 @@ SECURITY_BIN = "/usr/bin/security"
 KEYCHAIN_SERVICE = "Claude Code-credentials"
 KEYCHAIN_TIMEOUT_SECONDS = 5
 KEYCHAIN_NOT_FOUND_EXIT = 44
+# 인증 JSON claudeAiOauth.subscriptionType의 값(Claude Code 2.1.330 기준).
+CLAUDE_PLAN_LABELS = {
+    "pro": "Pro",
+    "max": "Max",
+    "max_5x": "Max 5x",
+    "max_20x": "Max 20x",
+    "team": "Team",
+    "enterprise": "Enterprise",
+}
+_SUBSCRIPTION_TYPES = ("pro", "max", "team", "enterprise")
+# rateLimitTier는 Max의 배수 구분에만 쓴다. Team도 default_claude_max_5x를 가질 수 있고,
+# 요금제를 바꾼 뒤 이전 tier가 남을 수도 있어 tier만으로 요금제를 정하지 않는다.
+_MAX_TIERS = {"default_claude_max_5x": "max_5x", "default_claude_max_20x": "max_20x"}
 _ACCOUNT_RE = re.compile(r"^[a-zA-Z0-9._-]+$")
+
+
+def format_claude_plan(plan_type: str | None) -> str | None:
+    return CLAUDE_PLAN_LABELS.get(plan_type) if plan_type else None
 
 
 def claude_config_dir() -> Path:
@@ -72,9 +89,22 @@ class TokenLookup:
     token: str | None
     problem: str | None = None  # 토큰을 못 찾은 이유(사용자 안내용, 비밀 값 없음)
     source: str | None = None  # "keychain" | "file"
+    plan_type: str | None = None  # CLAUDE_PLAN_LABELS의 키만
 
 
-def _token_from_json(text: str) -> str | None:
+def _plan_from_oauth(oauth: dict) -> str | None:
+    """아는 값만 요금제로 바꾼다. 인증 JSON의 원래 문자열은 보관하지 않는다."""
+    subscription = oauth.get("subscriptionType")
+    if subscription not in _SUBSCRIPTION_TYPES:
+        return None
+    tier = oauth.get("rateLimitTier")
+    if subscription == "max" and isinstance(tier, str):
+        return _MAX_TIERS.get(tier, subscription)
+    return subscription
+
+
+def _credentials_from_json(text: str) -> tuple[str, str | None] | None:
+    """(토큰, 요금제). 요금제를 몰라도 토큰은 쓴다."""
     try:
         data = json.loads(text)
     except (json.JSONDecodeError, TypeError):
@@ -85,19 +115,22 @@ def _token_from_json(text: str) -> str | None:
     if not isinstance(oauth, dict):
         return None
     token = oauth.get("accessToken") or oauth.get("access_token")
-    return token if isinstance(token, str) and token else None
+    if not isinstance(token, str) or not token:
+        return None
+    return token, _plan_from_oauth(oauth)
 
 
 def _token_from_path(path: Path) -> TokenLookup:
     if not path.is_file():
         return TokenLookup(None)
     try:
-        token = _token_from_json(path.read_text())
+        found = _credentials_from_json(path.read_text())
     except OSError:
         return TokenLookup(None, "인증 파일을 읽을 수 없음")
-    if token is None:
+    if found is None:
         return TokenLookup(None, "인증 파일 형식 오류")
-    return TokenLookup(token, source="file")
+    token, plan = found
+    return TokenLookup(token, source="file", plan_type=plan)
 
 
 def _token_from_keychain() -> TokenLookup:
@@ -127,10 +160,11 @@ def _token_from_keychain() -> TokenLookup:
         return TokenLookup(None)
     if result.returncode != 0:
         return TokenLookup(None, "키체인 접근 거부 또는 잠김 (허용 후 새로고침)")
-    token = _token_from_json(result.stdout.strip())
-    if token is None:
+    found = _credentials_from_json(result.stdout.strip())
+    if found is None:
         return TokenLookup(None, "키체인 인증 정보 형식 오류")
-    return TokenLookup(token, source="keychain")
+    token, plan = found
+    return TokenLookup(token, source="keychain", plan_type=plan)
 
 
 def find_access_token() -> TokenLookup:
@@ -233,7 +267,7 @@ class ClaudeFetcher:
             with httpx.Client(timeout=15.0) as client:
                 response = client.get(CLAUDE_USAGE_URL, headers=headers)
                 response.raise_for_status()
-                return parse_claude_usage(response.json())
+                return replace(parse_claude_usage(response.json()), plan_type=lookup.plan_type)
         except httpx.HTTPStatusError as exc:
             status = exc.response.status_code if exc.response is not None else "unknown"
             return _error(now, _status_message(status))
