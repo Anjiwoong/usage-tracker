@@ -13,11 +13,15 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 DEFAULT_POLL_INTERVAL = 60
 MIN_POLL_INTERVAL = 15
 MAX_POLL_INTERVAL = 3600
+# Claude 사용량 API는 속도 제한이 빡빡해(1분 주기면 429) 따로 더 길게 조회한다.
+DEFAULT_CLAUDE_POLL_INTERVAL = 300
+MIN_CLAUDE_POLL_INTERVAL = 60
 
 
 @dataclass(frozen=True)
 class Config:
     poll_interval_seconds: int = DEFAULT_POLL_INTERVAL
+    claude_poll_interval_seconds: int = DEFAULT_CLAUDE_POLL_INTERVAL
     alert_threshold_warn: int = DEFAULT_WARN
     alert_threshold_critical: int = DEFAULT_CRITICAL
     warnings: tuple[str, ...] = field(default=())
@@ -51,6 +55,15 @@ def load_config() -> Config:
         )
         interval = clamped
 
+    claude_interval = _read_int("CLAUDE_POLL_INTERVAL_SECONDS", DEFAULT_CLAUDE_POLL_INTERVAL, warnings)
+    if not MIN_CLAUDE_POLL_INTERVAL <= claude_interval <= MAX_POLL_INTERVAL:
+        clamped = min(max(claude_interval, MIN_CLAUDE_POLL_INTERVAL), MAX_POLL_INTERVAL)
+        warnings.append(
+            f"CLAUDE_POLL_INTERVAL_SECONDS={claude_interval}는 범위({MIN_CLAUDE_POLL_INTERVAL}~"
+            f"{MAX_POLL_INTERVAL}초)를 벗어나 {clamped}초를 사용합니다"
+        )
+        claude_interval = clamped
+
     warn = _read_int("ALERT_THRESHOLD_WARN", DEFAULT_WARN, warnings)
     critical = _read_int("ALERT_THRESHOLD_CRITICAL", DEFAULT_CRITICAL, warnings)
     if not (1 <= warn < critical <= 100):
@@ -62,6 +75,7 @@ def load_config() -> Config:
 
     return Config(
         poll_interval_seconds=interval,
+        claude_poll_interval_seconds=claude_interval,
         alert_threshold_warn=warn,
         alert_threshold_critical=critical,
         warnings=tuple(warnings),

@@ -23,12 +23,15 @@ class ServiceState:
     last_good: Usage | None = None
     last_error: str | None = None
     last_attempt_at: datetime | None = None
+    min_stale_after: timedelta | None = None  # 조회 주기가 긴 서비스는 '오래됨' 기준도 늘린다
 
     @property
     def last_success_at(self) -> datetime | None:
         return self.last_good.fetched_at if self.last_good else None
 
     def is_stale(self, now: datetime, stale_after: timedelta) -> bool:
+        if self.min_stale_after is not None:
+            stale_after = max(stale_after, self.min_stale_after)
         success = self.last_success_at
         return success is not None and now - success > stale_after
 
@@ -45,9 +48,16 @@ class ServiceState:
 class StateStore:
     """서비스별 마지막 정상 값과 최신 오류를 따로 보관한다. 메인 스레드에서만 갱신한다."""
 
-    def __init__(self, stale_after: timedelta = STALE_AFTER) -> None:
+    def __init__(
+        self,
+        stale_after: timedelta = STALE_AFTER,
+        service_stale_after: dict[str, timedelta] | None = None,
+    ) -> None:
         self.stale_after = stale_after
-        self._services = {service: ServiceState(service) for service in SERVICES}
+        overrides = service_stale_after or {}
+        self._services = {
+            service: ServiceState(service, min_stale_after=overrides.get(service)) for service in SERVICES
+        }
         self.last_refresh_at: datetime | None = None
 
     def update(self, service: str, usage: Usage) -> None:

@@ -425,15 +425,22 @@ def menubar_entry(state: ServiceState, now: datetime, thresholds: Thresholds, st
         return MenubarEntry(state.service, "…", None, True)
     if status == ServiceStatus.FAILED:
         return MenubarEntry(state.service, "⚠", None, True)
-    window = binding_window(state.last_good, now)  # type: ignore[arg-type]
-    if window is None:
-        # 데이터가 없거나 모든 한도가 리셋되어 새 값을 기다리는 중
+    # 메뉴바는 항상 5시간 한도를 보여준다(주간 한도는 메뉴의 카드·경고 줄과 소진 시 ⛔로 알린다).
+    dimmed = status != ServiceStatus.OK
+    block = limit_block(state.last_good, now)  # type: ignore[arg-type]
+    if block is not None:
+        # 어느 한도든 소진되면 다시 쓸 수 있을 때까지의 시간을, 그 시각을 모르면 소진된 한도의 값을 보여준다.
+        if block.resets_at is not None:
+            text = f"⛔{format_short_countdown(int((block.resets_at - now).total_seconds()))}"
+        else:
+            text = f"{display_percent(max(w.used_percent or 0.0 for w in block.windows))}%"
+        return MenubarEntry(state.service, text, StatusLevel.RED, dimmed)
+    window, _week = usage_windows(state.last_good)  # type: ignore[arg-type]
+    if not window.is_current(now):
+        # 데이터가 없거나 5시간 한도가 리셋되어 새 값을 기다리는 중
         return MenubarEntry(state.service, "—", None, True)
     used = window.used_percent or 0.0
     text = f"{display_percent(used)}%"
-    block = limit_block(state.last_good, now)  # type: ignore[arg-type]
-    if block is not None and block.resets_at is not None:
-        text = f"⛔{format_short_countdown(int((block.resets_at - now).total_seconds()))}"
     return MenubarEntry(
         state.service,
         text,

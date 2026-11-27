@@ -30,7 +30,7 @@ from usage_tracker.popover import (
     safe_service_lines,
     utcnow,
 )
-from usage_tracker.refresh import RefreshCoordinator
+from usage_tracker.refresh import RefreshCoordinator, ThrottledFetch
 from usage_tracker.state import STALE_AFTER, StateStore
 
 REFRESH_TITLE = "지금 새로고침"
@@ -92,10 +92,14 @@ class UsageTrackerApp(rumps.App):
         for warning in self.config.warnings:
             print(f"[usage-tracker] 설정 경고: {warning}", file=sys.stderr)
         self.thresholds = self.config.thresholds
-        self.state = StateStore(stale_after=stale_after_for(self.config.poll_interval_seconds))
+        self.state = StateStore(
+            stale_after=stale_after_for(self.config.poll_interval_seconds),
+            service_stale_after={"claude": stale_after_for(self.config.claude_poll_interval_seconds)},
+        )
         self.alerts = AlertService(self.thresholds, notify=self._send_notification)
+        self.claude_fetch = ThrottledFetch(ClaudeFetcher().fetch, self.config.claude_poll_interval_seconds)
         self.refresher = RefreshCoordinator(
-            fetchers={"claude": ClaudeFetcher().fetch, "codex": CodexFetcher().fetch},
+            fetchers={"claude": self.claude_fetch, "codex": CodexFetcher().fetch},
             on_result=self._apply_results,
             dispatch=AppHelper.callAfter,
         )
@@ -145,6 +149,7 @@ class UsageTrackerApp(rumps.App):
         self._request_refresh()
 
     def refresh_now(self, _sender) -> None:
+        self.claude_fetch.allow_next()
         self._request_refresh()
 
     def _request_refresh(self) -> None:

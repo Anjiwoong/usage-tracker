@@ -49,8 +49,8 @@ def test_menubar_attributed_title_builds():
     entries = menubar_entries(sample_store(), NOW + timedelta(minutes=1), T)
     title = build_menubar_attributed_title(entries)
     text = str(title.string())
-    assert "85%" in text and "41%" in text  # 각 서비스의 5시간·주간 중 높은 값
-    assert text.index("85%") < text.index("41%")  # Claude → Codex
+    assert text.count("24%") == 2  # 각 서비스의 5시간 값
+    assert [e.service for e in entries] == ["claude", "codex"]  # Claude → Codex
     assert "🟢" not in text
 
 

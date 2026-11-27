@@ -146,15 +146,15 @@ def test_footer_shows_refreshing_state():
 def test_menubar_shows_both_services_in_order_even_on_failure():
     store = store_with(codex=codex_error(), claude=claude(24, 41))
     entries = menubar_entries(store, NOW, T)
-    assert [(e.service, e.text) for e in entries] == [("claude", "41%"), ("codex", "⚠")]
-    assert menubar_fallback_title(entries) == "Cl 41%  Co ⚠"
+    assert [(e.service, e.text) for e in entries] == [("claude", "24%"), ("codex", "⚠")]
+    assert menubar_fallback_title(entries) == "Cl 24%  Co ⚠"
 
 
-def test_menubar_uses_higher_of_five_hour_and_weekly():
+def test_menubar_shows_five_hour_even_if_weekly_is_higher():
     store = store_with(claude=claude(10, 92), codex=codex(85, 20))
     entries = menubar_entries(store, NOW, T)
-    assert [e.text for e in entries] == ["92%", "85%"]
-    assert [e.level for e in entries] == [StatusLevel.RED, StatusLevel.YELLOW]
+    assert [e.text for e in entries] == ["10%", "85%"]
+    assert [e.level for e in entries] == [StatusLevel.GREEN, StatusLevel.YELLOW]
     assert not any(e.dimmed for e in entries)
 
 
@@ -197,8 +197,7 @@ def test_expired_window_shows_waiting_not_old_value():
     assert "⛔" not in joined
     assert not any(l.kind == "metric" and l.percent == 100 for l in lines)
     entry = menubar_entries(store, later, T)[1]
-    assert entry.text == "30%"  # 집계에서 리셋된 창 제외
-    assert entry.level == StatusLevel.GREEN
+    assert entry.text == "—"  # 5시간 창이 리셋되어 새 값 대기(주간 값으로 대신하지 않음)
     assert "5시간 리셋됨(새 값 대기)" in menubar_tooltip(store, later)
 
 
@@ -290,3 +289,10 @@ def test_service_card_missing_and_expired_rows():
     ]
     loading = build_service_card(StateStore().get("codex"), NOW, T, StateStore().stale_after)
     assert loading.badge == "조회 중" and loading.rows == ()
+
+
+def test_menubar_weekly_exhausted_overrides_five_hour():
+    store = store_with(claude=claude(10, 100, week_reset=NOW + timedelta(hours=3)))
+    entry = menubar_entries(store, NOW, T)[0]
+    assert entry.text.startswith("⛔")
+    assert entry.level == StatusLevel.RED

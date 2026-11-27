@@ -16,12 +16,13 @@ from typing import Callable
 
 from usage_tracker.models import ClaudeUsage, CodexUsage, Usage
 
-FetchFn = Callable[[], Usage]
+FetchFn = Callable[[], "Usage | None"]  # None이면 이번엔 건너뜀(상태 변경 없음)
 ResultFn = Callable[[dict[str, Usage]], None]
 DispatchFn = Callable[[Callable[[], None]], None]
 SpawnFn = Callable[[Callable[[], None]], None]
 
 DEFAULT_MAX_DURATION = 90.0
+DEFAULT_BACKOFF_MAX = 1800.0
 STUCK_MESSAGE = "갱신 시간 초과 (응답이 멈춤)"
 
 _ERROR_FACTORIES = {
@@ -39,23 +40,80 @@ def _spawn_daemon(target: Callable[[], None]) -> None:
     threading.Thread(target=target, name="usage-refresh", daemon=True).start()
 
 
-def _safe_fetch(service: str, fetch: FetchFn) -> Usage:
+class ThrottledFetch:
+    """fetch를 최소 `interval`초 간격으로만 실행하고, 그 사이 호출은 None(건너뜀)을 돌려준다.
+
+    속도 제한(429, `usage.rate_limited`)을 받으면 연속 횟수만큼 간격을 두 배씩 늘린다
+    (Retry-After가 더 길면 그 값, 최대 `backoff_max`초). 정상 응답이 오면 원래 간격으로 돌아온다.
+    """
+
+    def __init__(
+        self,
+        fetch: Callable[[], Usage],
+        interval: float,
+        *,
+        backoff_max: float = DEFAULT_BACKOFF_MAX,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._fetch = fetch
+        self._interval = interval
+        self._backoff_max = backoff_max
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._next_at: float | None = None  # 이 시각 전에는 조회하지 않음
+        self._backoff_until: float | None = None  # 429 대기(수동 새로고침도 지킴)
+        self._limited_count = 0
+
+    def allow_next(self) -> None:
+        """수동 새로고침: 일반 대기는 건너뛰되 429 대기는 지킨다."""
+        with self._lock:
+            self._next_at = self._backoff_until
+
+    def __call__(self) -> Usage | None:
+        with self._lock:
+            now = self._clock()
+            if self._next_at is not None and now < self._next_at:
+                return None
+            # 진행 중 중복 호출을 막기 위해 미리 다음 시각을 잡아 둔다.
+            self._next_at = now + self._interval
+        usage = self._fetch()
+        with self._lock:
+            now = self._clock()
+            if getattr(usage, "rate_limited", False):
+                self._limited_count += 1
+                delay = min(self._interval * (2 ** (self._limited_count - 1)), self._backoff_max)
+                retry_after = getattr(usage, "retry_after_seconds", None)
+                if retry_after:
+                    delay = min(max(delay, retry_after), self._backoff_max)
+                self._backoff_until = now + delay
+                self._next_at = self._backoff_until
+            else:
+                if usage.error is None:
+                    self._limited_count = 0
+                self._backoff_until = None
+                self._next_at = now + self._interval
+        return usage
+
+
+def _safe_fetch(service: str, fetch: FetchFn) -> Usage | None:
     try:
         return fetch()
     except Exception as exc:  # noqa: BLE001 — 한 서비스의 예외가 전체 갱신을 막지 않게
         return error_usage(service, f"조회 실패: {type(exc).__name__}")
 
 
-def fetch_all(fetchers: dict[str, FetchFn], sink: dict[str, Usage] | None = None) -> dict[str, Usage]:
+def fetch_all(fetchers: dict[str, FetchFn], sink: dict[str, Usage | None] | None = None) -> dict[str, Usage]:
     """서비스를 동시에 조회한다. 데몬 스레드라 멈춘 fetch가 앱 종료를 막지 않는다.
-    sink에는 끝나는 대로 결과를 넣는다(멈춤 감지 시 끝난 결과는 살리기 위함)."""
+    sink에는 끝나는 대로 결과를 넣는다(멈춤 감지 시 끝난 결과는 살리기 위함).
+    건너뛴(None) 서비스는 결과에서 빠지고 sink에는 None으로 남는다."""
     results: dict[str, Usage] = {}
     lock = threading.Lock()
 
     def run(name: str, fn: FetchFn) -> None:
         usage = _safe_fetch(name, fn)
         with lock:
-            results[name] = usage
+            if usage is not None:
+                results[name] = usage
             if sink is not None:
                 sink[name] = usage
 
@@ -92,7 +150,7 @@ class RefreshCoordinator:
         self._running = False
         self._generation = 0
         self._started_at = 0.0
-        self._partial: dict[str, Usage] = {}
+        self._partial: dict[str, Usage | None] = {}
 
     @property
     def running(self) -> bool:
@@ -117,6 +175,7 @@ class RefreshCoordinator:
             results = {
                 name: abandoned.get(name) or error_usage(name, STUCK_MESSAGE)
                 for name in self._fetchers
+                if not (name in abandoned and abandoned[name] is None)  # 건너뛴 서비스는 그대로
             }
             try:
                 self._on_result(results)
@@ -132,7 +191,7 @@ class RefreshCoordinator:
             raise
         return True
 
-    def _work(self, generation: int, partial: dict[str, Usage]) -> None:
+    def _work(self, generation: int, partial: dict[str, Usage | None]) -> None:
         try:
             results = fetch_all(self._fetchers, sink=partial)
         except Exception:  # noqa: BLE001

@@ -101,7 +101,7 @@ def test_nan_does_not_break_menu():
     store.update("claude", usage)
     text = "\n".join(line.text for line in build_menu_lines(store, usage.fetched_at, Thresholds(), 60))
     assert "한도 데이터 없음" in text
-    assert [e.text for e in menubar_entries(store, usage.fetched_at, Thresholds())][0] == "10%"
+    assert [e.text for e in menubar_entries(store, usage.fetched_at, Thresholds())][0] == "—"  # 메뉴바는 5시간 기준
 
 
 def test_all_windows_missing_is_error_so_last_good_is_kept():
@@ -264,3 +264,22 @@ def test_fetch_network_error_is_short(monkeypatch):
     usage = ClaudeFetcher().fetch()
     assert usage.error == "네트워크 연결 실패"
     assert usage.five_hour_used_percent is None
+
+
+def test_fetch_rate_limited_marks_usage(monkeypatch):
+    use_token(monkeypatch)
+    response = JsonResponse({}, status=429)
+    response.headers = {"retry-after": "120"}
+    monkeypatch.setattr(httpx, "Client", mock_client(response))
+    usage = ClaudeFetcher().fetch()
+    assert "429" in usage.error
+    assert usage.rate_limited is True
+    assert usage.retry_after_seconds == 120
+
+
+def test_fetch_rate_limited_without_headers(monkeypatch):
+    use_token(monkeypatch)
+    monkeypatch.setattr(httpx, "Client", mock_client(JsonResponse({}, status=429)))
+    usage = ClaudeFetcher().fetch()
+    assert usage.rate_limited is True
+    assert usage.retry_after_seconds is None

@@ -240,11 +240,21 @@ def _error(now: datetime, message: str) -> ClaudeUsage:
     return ClaudeUsage(None, 0, None, 0, fetched_at=now, error=message)
 
 
+def _retry_after(response: httpx.Response | None) -> float | None:
+    """Retry-After 헤더(초)를 읽는다. 없거나 날짜 형식이면 None."""
+    try:
+        raw = response.headers.get("retry-after") if response is not None else None
+        value = float(raw) if raw is not None else None
+    except (AttributeError, TypeError, ValueError):
+        return None
+    return value if value is not None and value > 0 else None
+
+
 def _status_message(status: int | str) -> str:
     if status in (401, 403):
         return f"인증 만료 ({status}): 터미널에서 claude를 한 번 실행하면 토큰이 갱신됩니다"
     if status == 429:
-        return "요청이 많아 잠시 제한됨 (429): 자동으로 다시 시도합니다"
+        return "요청이 많아 잠시 제한됨 (429): 간격을 늘려 다시 시도합니다"
     return f"Claude 서버 오류 ({status})"
 
 
@@ -270,7 +280,11 @@ class ClaudeFetcher:
                 return replace(parse_claude_usage(response.json()), plan_type=lookup.plan_type)
         except httpx.HTTPStatusError as exc:
             status = exc.response.status_code if exc.response is not None else "unknown"
-            return _error(now, _status_message(status))
+            usage = _error(now, _status_message(status))
+            if status == 429:
+                usage.rate_limited = True
+                usage.retry_after_seconds = _retry_after(exc.response)
+            return usage
         except (ValueError, TypeError, AttributeError):
             return _error(now, "Claude 응답 형식을 읽을 수 없음")
         except httpx.TimeoutException:

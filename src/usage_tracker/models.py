@@ -68,6 +68,8 @@ class ClaudeUsage:
     error: str | None = None
     five_hour_resets_at: datetime | None = None
     seven_day_resets_at: datetime | None = None
+    rate_limited: bool = False  # 429 응답
+    retry_after_seconds: float | None = None  # 429의 Retry-After(초)
 
 
 Usage = ClaudeUsage | CodexUsage
