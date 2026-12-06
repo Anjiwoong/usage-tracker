@@ -137,7 +137,7 @@ def test_card_and_text_menu_use_normalized_icons(monkeypatch, tmp_path):
     store.update("claude", claude())
     store.update("codex", codex())
     frames = []
-    for state in store.services():
+    for state in (store.get("claude"), store.get("codex")):
         view = menu_views.service_card_view(build_service_card(state, NOW, Thresholds(), store.stale_after))
         icon = next(sub for sub in view.subviews() if sub.isKindOfClass_(NSImageView))
         assert_fills_every_scale(icon.image(), int(menu_views.ICON))

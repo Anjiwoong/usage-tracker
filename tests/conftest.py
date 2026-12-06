@@ -182,7 +182,7 @@ def _fixed_clock():
         patch.setenv("TZ", "Asia/Seoul")
         time.tzset()
         # datetime.now를 부르는 모듈 전부. main.utcnow는 popover의 시계를 쓴다.
-        for module in ("claude_fetcher", "codex_fetcher", "popover", "refresh", "state"):
+        for module in ("claude_fetcher", "codex_fetcher", "antigravity_fetcher", "popover", "refresh", "state"):
             patch.setattr(f"usage_tracker.{module}.datetime", FixedClock)
         yield
     time.tzset()
@@ -190,8 +190,19 @@ def _fixed_clock():
 
 @pytest.fixture(autouse=True)
 def _reset_codex_cache():
-    from usage_tracker import codex_fetcher
+    from usage_tracker import antigravity_fetcher, codex_fetcher
 
     codex_fetcher.clear_codex_executable_cache()
+    antigravity_fetcher.clear_agy_executable_cache()
     yield
     codex_fetcher.clear_codex_executable_cache()
+    antigravity_fetcher.clear_agy_executable_cache()
+
+
+@pytest.fixture(autouse=True)
+def _isolated_preferences(monkeypatch, tmp_path):
+    """메뉴바 표시 설정은 테스트마다 빈 임시 파일에서 시작한다(테스트끼리 섞이지 않게)."""
+    monkeypatch.setattr(
+        "usage_tracker.preferences.preferences_path",
+        lambda: tmp_path / "prefs" / "preferences.json",
+    )

@@ -5,11 +5,14 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from typing import Iterable
 
 from usage_tracker.claude_fetcher import format_claude_plan
 from usage_tracker.codex_fetcher import format_plan_label
 from usage_tracker.models import (
     SERVICE_NAMES,
+    SERVICE_SHORT_NAMES,
+    SERVICE_TAGS,
     SEVEN_DAY,
     ClaudeUsage,
     CodexUsage,
@@ -418,6 +421,11 @@ class MenubarEntry:
     level: StatusLevel | None
     dimmed: bool
 
+    @property
+    def tag(self) -> str | None:
+        """같은 아이콘을 쓰는 서비스(Antigravity의 두 그룹)를 구분하는 짧은 표시."""
+        return SERVICE_TAGS.get(self.service)
+
 
 def menubar_entry(state: ServiceState, now: datetime, thresholds: Thresholds, stale_after: timedelta) -> MenubarEntry:
     status = state.status(now, stale_after)
@@ -460,10 +468,23 @@ def format_short_countdown(seconds: int) -> str:
     return f"{max(seconds // 60, 1)}m"
 
 
-def menubar_entries(store: StateStore, now: datetime, thresholds: Thresholds) -> list[MenubarEntry]:
-    """항상 Claude → Codex 순서로 모든 서비스를 보여준다(실패해도 사라지지 않음)."""
+def _selected_states(store: StateStore, services: Iterable[str] | None) -> list[ServiceState]:
+    if services is None:
+        return store.services()
+    wanted = set(services)
+    return [state for state in store.services() if state.service in wanted]
+
+
+def menubar_entries(
+    store: StateStore,
+    now: datetime,
+    thresholds: Thresholds,
+    services: Iterable[str] | None = None,
+) -> list[MenubarEntry]:
+    """고른 서비스(None이면 전부)를 항상 같은 순서(Claude → Codex → Antigravity)로 보여준다.
+    조회에 실패해도 사라지지 않는다."""
     entries = []
-    for state in store.services():
+    for state in _selected_states(store, services):
         try:
             entries.append(menubar_entry(state, now, thresholds, store.stale_after))
         except Exception:  # noqa: BLE001
@@ -472,7 +493,9 @@ def menubar_entries(store: StateStore, now: datetime, thresholds: Thresholds) ->
 
 
 def menubar_fallback_title(entries: list[MenubarEntry]) -> str:
-    return "  ".join(f"{SERVICE_NAMES[e.service][:2]} {e.text}" for e in entries)
+    if not entries:
+        return "Usage"
+    return "  ".join(f"{SERVICE_SHORT_NAMES.get(e.service, e.service[:2])} {e.text}" for e in entries)
 
 
 def _window_summary(window: UsageWindow, now: datetime | None = None) -> str:
@@ -505,14 +528,20 @@ def service_summary(state: ServiceState, now: datetime, stale_after: timedelta) 
     return text
 
 
-def menubar_tooltip(store: StateStore, now: datetime, refreshing: bool = False) -> str:
+def menubar_tooltip(
+    store: StateStore,
+    now: datetime,
+    refreshing: bool = False,
+    services: Iterable[str] | None = None,
+) -> str:
+    """메뉴바에 보이는 서비스만 요약한다(하나도 없으면 전부)."""
     lines = []
-    for state in store.services():
+    for state in _selected_states(store, services) or store.services():
         try:
             lines.append(service_summary(state, now, store.stale_after))
         except Exception:  # noqa: BLE001
             lines.append(f"{SERVICE_NAMES[state.service]}: 표시 오류")
-    lines.append("메뉴바 숫자: 5시간·주간 중 더 높은 사용률 (⛔는 한도 소진, 다시 쓸 수 있을 때까지 남은 시간)")
+    lines.append("메뉴바 숫자: 5시간 한도 사용률 (⛔는 한도 소진, 다시 쓸 수 있을 때까지 남은 시간)")
     if refreshing:
         lines.append("새로고침 중…")
     return "\n".join(lines)

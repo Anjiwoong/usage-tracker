@@ -14,7 +14,7 @@ import time
 from datetime import datetime, timezone
 from typing import Callable
 
-from usage_tracker.models import ClaudeUsage, CodexUsage, Usage
+from usage_tracker.models import ANTIGRAVITY_SERVICES, AntigravityUsage, ClaudeUsage, CodexUsage, Usage
 
 FetchFn = Callable[[], "Usage | None"]  # None이면 이번엔 건너뜀(상태 변경 없음)
 ResultFn = Callable[[dict[str, Usage]], None]
@@ -28,6 +28,10 @@ STUCK_MESSAGE = "갱신 시간 초과 (응답이 멈춤)"
 _ERROR_FACTORIES = {
     "claude": lambda now, msg: ClaudeUsage(None, 0, None, 0, fetched_at=now, error=msg),
     "codex": lambda now, msg: CodexUsage(None, 0, None, 0, fetched_at=now, error=msg),
+    **{
+        service: (lambda now, msg: AntigravityUsage(None, 0, None, 0, fetched_at=now, error=msg))
+        for service in ANTIGRAVITY_SERVICES
+    },
 }
 
 

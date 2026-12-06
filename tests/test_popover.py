@@ -17,6 +17,7 @@ from usage_tracker.popover import (
 from usage_tracker.state import StateStore
 
 T = Thresholds(80, 90)
+CC = ("claude", "codex")  # 메뉴바에 Claude·Codex만 고른 경우
 
 
 def store_with(**results):
@@ -57,7 +58,8 @@ def test_menu_order_is_claude_then_codex_without_cursor():
     store = store_with(codex=codex(plan_type="team"), claude=claude())
     lines = texts(store)
     headers = [line.text for line in build_menu_lines(store, NOW, T, 60) if line.kind == "header"]
-    assert headers == ["Claude", "Codex Team"]
+    assert headers[:2] == ["Claude", "Codex Team"]
+    assert headers[2:] == ["Antigravity Gemini  ·  조회 중…", "Antigravity Claude·GPT  ·  조회 중…"]
     joined = "\n".join(lines)
     assert "Cursor" not in joined
 
@@ -145,14 +147,14 @@ def test_footer_shows_refreshing_state():
 
 def test_menubar_shows_both_services_in_order_even_on_failure():
     store = store_with(codex=codex_error(), claude=claude(24, 41))
-    entries = menubar_entries(store, NOW, T)
+    entries = menubar_entries(store, NOW, T, CC)
     assert [(e.service, e.text) for e in entries] == [("claude", "24%"), ("codex", "⚠")]
     assert menubar_fallback_title(entries) == "Cl 24%  Co ⚠"
 
 
 def test_menubar_shows_five_hour_even_if_weekly_is_higher():
     store = store_with(claude=claude(10, 92), codex=codex(85, 20))
-    entries = menubar_entries(store, NOW, T)
+    entries = menubar_entries(store, NOW, T, CC)
     assert [e.text for e in entries] == ["10%", "85%"]
     assert [e.level for e in entries] == [StatusLevel.GREEN, StatusLevel.YELLOW]
     assert not any(e.dimmed for e in entries)
@@ -161,15 +163,15 @@ def test_menubar_shows_five_hour_even_if_weekly_is_higher():
 def test_menubar_dims_error_and_stale_values():
     store = store_with(claude=claude(at=NOW), codex=codex(at=NOW))
     store.update("codex", codex_error(at=NOW + timedelta(minutes=1)))
-    entries = menubar_entries(store, NOW + timedelta(minutes=1), T)
+    entries = menubar_entries(store, NOW + timedelta(minutes=1), T, CC)
     assert [(e.text, e.dimmed) for e in entries] == [("24%", False), ("52%", True)]
-    entries = menubar_entries(store, NOW + timedelta(minutes=30), T)
+    entries = menubar_entries(store, NOW + timedelta(minutes=30), T, CC)
     assert entries[0].dimmed
 
 
 def test_menubar_loading_state():
     entries = menubar_entries(StateStore(), NOW, T)
-    assert [e.text for e in entries] == ["…", "…"]
+    assert [e.text for e in entries] == ["…", "…", "…", "…"]  # 고르지 않으면 모든 서비스
 
 
 def test_tooltip_explains_services_and_meaning():
@@ -177,7 +179,7 @@ def test_tooltip_explains_services_and_meaning():
     tip = menubar_tooltip(store, NOW, refreshing=True)
     assert "Claude: 5시간 24% 사용(76% 남음), 주간 41% 사용(59% 남음)" in tip
     assert "Codex: 조회 실패" in tip
-    assert "더 높은 사용률" in tip
+    assert "5시간 한도 사용률" in tip
     assert "새로고침 중" in tip
 
 
@@ -213,7 +215,7 @@ def test_exhausted_menubar_shows_countdown():
         claude=claude(100, 40, five_reset=NOW + timedelta(hours=1, minutes=20)),
         codex=codex(20, 100, week_reset=NOW + timedelta(minutes=35)),
     )
-    entries = menubar_entries(store, NOW, T)
+    entries = menubar_entries(store, NOW, T, CC)
     assert [e.text for e in entries] == ["⛔1:20", "⛔35m"]
     tip = menubar_tooltip(store, NOW)
     assert "한도 소진, 1시간 20분 후 리셋" in tip
@@ -234,7 +236,7 @@ def test_inf_and_nan_stored_values_do_not_break_menu():
     store.update("claude", bad)
     lines = build_menu_lines(store, NOW, T, 60)
     assert "한도 데이터 없음" in "\n".join(l.text for l in lines)
-    assert [e.text for e in menubar_entries(store, NOW, T)][0] == "—"
+    assert [e.text for e in menubar_entries(store, NOW, T, CC)][0] == "—"
 
 
 def test_one_service_display_error_does_not_break_other(monkeypatch):
@@ -293,6 +295,6 @@ def test_service_card_missing_and_expired_rows():
 
 def test_menubar_weekly_exhausted_overrides_five_hour():
     store = store_with(claude=claude(10, 100, week_reset=NOW + timedelta(hours=3)))
-    entry = menubar_entries(store, NOW, T)[0]
+    entry = menubar_entries(store, NOW, T, CC)[0]
     assert entry.text.startswith("⛔")
     assert entry.level == StatusLevel.RED

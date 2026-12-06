@@ -50,7 +50,7 @@ def test_menubar_attributed_title_builds():
     title = build_menubar_attributed_title(entries)
     text = str(title.string())
     assert text.count("24%") == 2  # 각 서비스의 5시간 값
-    assert [e.service for e in entries] == ["claude", "codex"]  # Claude → Codex
+    assert [e.service for e in entries] == ["claude", "codex", "antigravity_gemini", "antigravity_3p"]
     assert "🟢" not in text
 
 
@@ -270,3 +270,79 @@ def test_card_views_render_for_every_state():
         rep = view.bitmapImageRepForCachingDisplayInRect_(view.bounds())
         view.cacheDisplayInRect_toBitmapImageRep_(view.bounds(), rep)  # 실제로 그려 본다
         assert view.accessibilityLabel()
+
+
+def test_menubar_selection_submenu_toggles_and_persists(monkeypatch):
+    from tests.helpers import antigravity
+    from usage_tracker.preferences import load_preferences
+
+    app_main, app = make_app(monkeypatch)
+    assert app_main.MENUBAR_SELECT_TITLE in native_titles(app)
+    choices = app._menubar_choices
+    assert list(choices) == ["claude", "codex", "antigravity_gemini", "antigravity_3p"]
+    assert all(choice.state == 1 for choice in choices.values())  # 기본: 모두 표시
+
+    app._apply_results({
+        "claude": claude(24, 10), "codex": codex(52, 10),
+        "antigravity_gemini": antigravity(30, 5), "antigravity_3p": antigravity(7, 1),
+    })
+    assert app.title == "Cl 24%  Co 52%  AG 30%  AC 7%"
+
+    app.toggle_menubar_service(choices["codex"])
+    app.toggle_menubar_service(choices["antigravity_3p"])
+    assert app.title == "Cl 24%  AG 30%"
+    assert choices["codex"].state == 0 and choices["claude"].state == 1
+    assert load_preferences().menubar_services() == ("claude", "antigravity_gemini")
+    # 메뉴의 카드는 메뉴바 선택과 상관없이 모두 보인다
+    assert any(t.startswith("Codex") for t in native_titles(app))
+
+    # 마지막 하나는 끌 수 없다
+    app.toggle_menubar_service(choices["claude"])
+    app.toggle_menubar_service(choices["antigravity_gemini"])
+    assert app.title == "AG 30%"
+    assert choices["antigravity_gemini"].state == 1
+
+    # 다음 실행에도 유지
+    _, again = make_app(monkeypatch)
+    assert again.preferences.menubar_services() == ("antigravity_gemini",)
+    assert again._menubar_choices["claude"].state == 0
+
+
+def test_refresh_now_forces_antigravity_rerun(monkeypatch):
+    _, app = make_app(monkeypatch)
+    app.refresher._spawn = lambda _fn: None
+    app.antigravity._cached = {"x": None}
+    app.antigravity._cached_at = 10**9
+    allowed = []
+    for fetch in app.antigravity_fetches.values():
+        monkeypatch.setattr(fetch, "allow_next", lambda: allowed.append(1))
+    app.refresh_now(None)
+    assert app.antigravity._cached_at == float("-inf")
+    assert len(allowed) == 2
+
+
+def test_menubar_title_tags_antigravity_groups():
+    from tests.helpers import antigravity
+    from usage_tracker.menubar_display import EMPTY_TITLE, build_menubar_attributed_title
+
+    store = StateStore()
+    store.update("antigravity_gemini", antigravity(30, 5))
+    store.update("antigravity_3p", antigravity(7, 1))
+    entries = menubar_entries(store, NOW, T, ("antigravity_gemini", "antigravity_3p"))
+    text = str(build_menubar_attributed_title(entries).string())
+    assert " G 30%" in text and " CG 7%" in text
+    assert str(build_menubar_attributed_title([]).string()) == EMPTY_TITLE
+
+
+def test_antigravity_card_builds():
+    from tests.helpers import antigravity
+    from usage_tracker.menu_views import service_card_view
+    from usage_tracker.popover import build_service_card
+
+    store = StateStore()
+    store.update("antigravity_3p", antigravity(100, 40, five_reset=NOW + timedelta(minutes=30)))
+    card = build_service_card(store.get("antigravity_3p"), NOW, T, store.stale_after)
+    assert card.name == "Antigravity Claude·GPT" and card.plan is None
+    assert any("한도 소진" in note.text for note in card.notes)
+    view = service_card_view(card)
+    assert "Antigravity Claude·GPT" in view_text(view)

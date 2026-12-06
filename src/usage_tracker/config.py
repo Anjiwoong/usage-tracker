@@ -16,12 +16,16 @@ MAX_POLL_INTERVAL = 3600
 # Claude 사용량 API는 속도 제한이 빡빡해(1분 주기면 429) 따로 더 길게 조회한다.
 DEFAULT_CLAUDE_POLL_INTERVAL = 300
 MIN_CLAUDE_POLL_INTERVAL = 60
+# Antigravity CLI는 조회할 때마다 언어 서버를 띄워 몇 초가 걸리므로 자주 실행하지 않는다.
+DEFAULT_ANTIGRAVITY_POLL_INTERVAL = 180
+MIN_ANTIGRAVITY_POLL_INTERVAL = 60
 
 
 @dataclass(frozen=True)
 class Config:
     poll_interval_seconds: int = DEFAULT_POLL_INTERVAL
     claude_poll_interval_seconds: int = DEFAULT_CLAUDE_POLL_INTERVAL
+    antigravity_poll_interval_seconds: int = DEFAULT_ANTIGRAVITY_POLL_INTERVAL
     alert_threshold_warn: int = DEFAULT_WARN
     alert_threshold_critical: int = DEFAULT_CRITICAL
     warnings: tuple[str, ...] = field(default=())
@@ -42,6 +46,17 @@ def _read_int(name: str, default: int, warnings: list[str]) -> int:
         return default
 
 
+def _read_interval(name: str, default: int, minimum: int, warnings: list[str]) -> int:
+    value = _read_int(name, default, warnings)
+    if not minimum <= value <= MAX_POLL_INTERVAL:
+        clamped = min(max(value, minimum), MAX_POLL_INTERVAL)
+        warnings.append(
+            f"{name}={value}는 범위({minimum}~{MAX_POLL_INTERVAL}초)를 벗어나 {clamped}초를 사용합니다"
+        )
+        value = clamped
+    return value
+
+
 def load_config() -> Config:
     load_dotenv(PROJECT_ROOT / ".env")
     warnings: list[str] = []
@@ -55,14 +70,12 @@ def load_config() -> Config:
         )
         interval = clamped
 
-    claude_interval = _read_int("CLAUDE_POLL_INTERVAL_SECONDS", DEFAULT_CLAUDE_POLL_INTERVAL, warnings)
-    if not MIN_CLAUDE_POLL_INTERVAL <= claude_interval <= MAX_POLL_INTERVAL:
-        clamped = min(max(claude_interval, MIN_CLAUDE_POLL_INTERVAL), MAX_POLL_INTERVAL)
-        warnings.append(
-            f"CLAUDE_POLL_INTERVAL_SECONDS={claude_interval}는 범위({MIN_CLAUDE_POLL_INTERVAL}~"
-            f"{MAX_POLL_INTERVAL}초)를 벗어나 {clamped}초를 사용합니다"
-        )
-        claude_interval = clamped
+    claude_interval = _read_interval(
+        "CLAUDE_POLL_INTERVAL_SECONDS", DEFAULT_CLAUDE_POLL_INTERVAL, MIN_CLAUDE_POLL_INTERVAL, warnings
+    )
+    antigravity_interval = _read_interval(
+        "ANTIGRAVITY_POLL_INTERVAL_SECONDS", DEFAULT_ANTIGRAVITY_POLL_INTERVAL, MIN_ANTIGRAVITY_POLL_INTERVAL, warnings
+    )
 
     warn = _read_int("ALERT_THRESHOLD_WARN", DEFAULT_WARN, warnings)
     critical = _read_int("ALERT_THRESHOLD_CRITICAL", DEFAULT_CRITICAL, warnings)
@@ -76,6 +89,7 @@ def load_config() -> Config:
     return Config(
         poll_interval_seconds=interval,
         claude_poll_interval_seconds=claude_interval,
+        antigravity_poll_interval_seconds=antigravity_interval,
         alert_threshold_warn=warn,
         alert_threshold_critical=critical,
         warnings=tuple(warnings),

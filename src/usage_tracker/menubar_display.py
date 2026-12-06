@@ -22,7 +22,8 @@ from usage_tracker.popover import MenubarEntry, menubar_fallback_title
 ICON_SIZE = 13.0
 ICON_BASELINE_OFFSET = -2.0  # 13pt와 함께 숫자의 세로 중심·정수 픽셀에 맞는다
 
-FALLBACK_GLYPHS = {"claude": "◇", "codex": "◈"}
+FALLBACK_GLYPHS = {"claude": "◇", "codex": "◈", "antigravity_gemini": "△", "antigravity_3p": "△"}
+EMPTY_TITLE = "Usage"  # 메뉴바에 고른 서비스가 없을 때(메뉴를 열 자리는 남긴다)
 
 
 def _icon_attachment(service: str) -> NSAttributedString:
@@ -63,7 +64,11 @@ def build_menubar_attributed_title(entries: list[MenubarEntry]) -> NSMutableAttr
         if index > 0:
             append_text("  ")
         result.appendAttributedString_(_icon_attachment(entry.service))
+        if entry.tag:
+            append_text(f" {entry.tag}", NSColor.secondaryLabelColor())
         append_text(f" {entry.text}", _entry_color(entry))
+    if not entries:
+        append_text(EMPTY_TITLE, NSColor.labelColor())
     return result
 
 

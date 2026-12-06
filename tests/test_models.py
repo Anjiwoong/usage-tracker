@@ -13,8 +13,8 @@ def test_status_level_uses_warn_and_critical():
     assert Thresholds(50, 70).level(70) == StatusLevel.RED
 
 
-def test_services_are_claude_then_codex_only():
-    assert SERVICES == ("claude", "codex")
+def test_services_order_claude_codex_then_antigravity_groups():
+    assert SERVICES == ("claude", "codex", "antigravity_gemini", "antigravity_3p")
 
 
 def test_binding_window_picks_weekly_when_higher():

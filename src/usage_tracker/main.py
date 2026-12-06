@@ -9,14 +9,16 @@ from Foundation import NSObject
 from PyObjCTools import AppHelper
 
 from usage_tracker.alerts import Alert, AlertService
+from usage_tracker.antigravity_fetcher import AntigravityFetcher
 from usage_tracker.claude_fetcher import ClaudeFetcher
 from usage_tracker.codex_fetcher import CodexFetcher
 from usage_tracker.config import load_config
 from usage_tracker.menu_style import discard_items_on_error, menu_item_for_line, set_menu_items, view_menu_item
 from usage_tracker.menu_views import footer_view, note_view, service_card_view, symbol_image
 from usage_tracker.menubar_display import apply_menubar_display
-from usage_tracker.models import Usage, display_percent
+from usage_tracker.models import ANTIGRAVITY_SERVICES, SERVICE_NAMES, SERVICES, Usage, display_percent
 from usage_tracker.notifier import Notifier
+from usage_tracker.preferences import load_preferences, save_preferences
 from usage_tracker.popover import (
     CardNote,
     build_menu_lines,
@@ -37,6 +39,7 @@ REFRESH_TITLE = "지금 새로고침"
 REFRESHING_TITLE = "새로고침 중…"
 TEST_NOTIFICATION_TITLE = "알림 테스트"
 SETTINGS_TITLE = "설정 안내…"
+MENUBAR_SELECT_TITLE = "메뉴바에 표시"
 QUIT_TITLE = "종료"
 WAKE_REFRESH_DELAY_SECONDS = 5  # 잠자기 직후엔 네트워크가 아직 없어 실패하기 쉽다
 
@@ -92,24 +95,44 @@ class UsageTrackerApp(rumps.App):
         for warning in self.config.warnings:
             print(f"[usage-tracker] 설정 경고: {warning}", file=sys.stderr)
         self.thresholds = self.config.thresholds
+        antigravity_stale = stale_after_for(self.config.antigravity_poll_interval_seconds)
         self.state = StateStore(
             stale_after=stale_after_for(self.config.poll_interval_seconds),
-            service_stale_after={"claude": stale_after_for(self.config.claude_poll_interval_seconds)},
+            service_stale_after={
+                "claude": stale_after_for(self.config.claude_poll_interval_seconds),
+                **{service: antigravity_stale for service in ANTIGRAVITY_SERVICES},
+            },
         )
         self.alerts = AlertService(self.thresholds, notify=self._send_notification)
         self.claude_fetch = ThrottledFetch(ClaudeFetcher().fetch, self.config.claude_poll_interval_seconds)
+        self.antigravity = AntigravityFetcher()
+        # 두 그룹은 같은 주기로 함께 조회되고, CLI 실행은 AntigravityFetcher가 한 번으로 합친다.
+        self.antigravity_fetches = {
+            service: ThrottledFetch(self.antigravity.fetcher_for(service), self.config.antigravity_poll_interval_seconds)
+            for service in ANTIGRAVITY_SERVICES
+        }
         self.refresher = RefreshCoordinator(
-            fetchers={"claude": self.claude_fetch, "codex": CodexFetcher().fetch},
+            fetchers={"claude": self.claude_fetch, "codex": CodexFetcher().fetch, **self.antigravity_fetches},
             on_result=self._apply_results,
             dispatch=AppHelper.callAfter,
         )
+        self.preferences = load_preferences()
 
         self._refresh_item = rumps.MenuItem(REFRESH_TITLE, callback=self.refresh_now, key="r")
         self._test_item = rumps.MenuItem(TEST_NOTIFICATION_TITLE, callback=self.send_test_notification)
         self._settings_item = rumps.MenuItem(SETTINGS_TITLE, callback=self.show_settings_help, key=",")
         self._quit_item = rumps.MenuItem(QUIT_TITLE, callback=self.quit_app, key="q")
+        self._menubar_item = rumps.MenuItem(MENUBAR_SELECT_TITLE)
+        self._menubar_choices: dict[str, rumps.MenuItem] = {}
+        for service in SERVICES:
+            choice = rumps.MenuItem(SERVICE_NAMES[service], callback=self.toggle_menubar_service)
+            choice.service = service
+            self._menubar_choices[service] = choice
+            self._menubar_item[service] = choice
+        self._sync_menubar_choices()
         for item, symbol in (
             (self._refresh_item, "arrow.clockwise"),
+            (self._menubar_item, "menubar.rectangle"),
             (self._test_item, "bell"),
             (self._settings_item, "gearshape"),
             (self._quit_item, "power"),
@@ -150,7 +173,26 @@ class UsageTrackerApp(rumps.App):
 
     def refresh_now(self, _sender) -> None:
         self.claude_fetch.allow_next()
+        self.antigravity.invalidate()
+        for fetch in self.antigravity_fetches.values():
+            fetch.allow_next()
         self._request_refresh()
+
+    # ------------------------------------------------------------ 메뉴바 표시 선택
+
+    def _sync_menubar_choices(self) -> None:
+        for service, choice in self._menubar_choices.items():
+            choice.state = 1 if self.preferences.menubar_visible(service) else 0
+
+    def toggle_menubar_service(self, sender) -> None:
+        service = sender.service
+        visible = not self.preferences.menubar_visible(service)
+        if not visible and self.preferences.menubar_services() == (service,):
+            return  # 마지막 하나는 끄지 않는다(메뉴바에 아무것도 없으면 상태를 볼 수 없다)
+        self.preferences = self.preferences.with_menubar_visible(service, visible)
+        save_preferences(self.preferences)
+        self._sync_menubar_choices()
+        self._render()
 
     def _request_refresh(self) -> None:
         # 진행 중이면 새로 시작하지 않는다. 화면은 매번 다시 그려 카운트다운을 현재 시각에 맞춘다.
@@ -189,10 +231,11 @@ class UsageTrackerApp(rumps.App):
     def _render(self) -> None:
         now = utcnow()
         refreshing = self.refresher.running
+        visible = self.preferences.menubar_services()
         apply_menubar_display(
             self,
-            menubar_entries(self.state, now, self.thresholds),
-            menubar_tooltip(self.state, now, refreshing),
+            menubar_entries(self.state, now, self.thresholds, visible),
+            menubar_tooltip(self.state, now, refreshing, visible),
         )
         if self._menu_open:
             self._menu_pending = True  # 닫힐 때 반영
@@ -224,6 +267,7 @@ class UsageTrackerApp(rumps.App):
         self._update_refresh_item(refreshing)
         items += [
             ("refresh", self._refresh_item),
+            ("menubar-select", self._menubar_item),
             ("test-notification", self._test_item),
             ("settings", self._settings_item),
             ("sep-quit", None),
@@ -277,8 +321,13 @@ class UsageTrackerApp(rumps.App):
         lines = [
             "Claude: 터미널에서 `claude auth login` (Claude Pro/Max)",
             "Codex: 터미널에서 `codex login` (Codex CLI 필요)",
+            "Antigravity: 터미널에서 `agy` 실행 후 로그인 (Antigravity CLI 필요)",
             "",
-            f"갱신 주기 {self.config.poll_interval_seconds}초 · "
+            "메뉴바에 보일 서비스는 메뉴의 「메뉴바에 표시」에서 고릅니다(바로 적용·저장).",
+            "",
+            f"갱신 주기 {self.config.poll_interval_seconds}초 "
+            f"(Claude {self.config.claude_poll_interval_seconds}초, "
+            f"Antigravity {self.config.antigravity_poll_interval_seconds}초) · "
             f"경고 {self.thresholds.warn}% · 위험 {self.thresholds.critical}%",
             ".env의 POLL_INTERVAL_SECONDS, ALERT_THRESHOLD_WARN, "
             "ALERT_THRESHOLD_CRITICAL로 바꿀 수 있습니다(재시작 필요).",
