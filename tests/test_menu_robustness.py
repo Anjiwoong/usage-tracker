@@ -16,7 +16,7 @@ from AppKit import (  # noqa: E402
     NSWindowStyleMaskBorderless,
 )
 
-from tests.helpers import NOW, claude, claude_error, codex, codex_error  # noqa: E402
+from tests.helpers import sync_antigravity, NOW, claude, claude_error, codex, codex_error  # noqa: E402
 from usage_tracker import main as app_main  # noqa: E402
 from usage_tracker.menu_style import _callback_registry  # noqa: E402
 from usage_tracker.menu_views import CARD_WIDTH, _BadgeView, footer_view, note_view, service_card_view  # noqa: E402
@@ -32,6 +32,7 @@ FAR = datetime(9999, 12, 31, 23, 59, tzinfo=timezone.utc)
 def app(monkeypatch):
     app = app_main.UsageTrackerApp()
     app.notifier.senders = [lambda _t, _m: None]
+    sync_antigravity(app)
     return app
 
 

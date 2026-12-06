@@ -6,7 +6,7 @@ from usage_tracker.state import ServiceStatus, StateStore
 
 def test_initial_status_is_loading():
     store = StateStore()
-    assert [s.service for s in store.services()] == ["claude", "codex"]
+    assert [s.service for s in store.services()] == ["claude", "codex", "antigravity_gemini", "antigravity_3p"]
     assert store.status("claude", NOW) == ServiceStatus.LOADING
 
 

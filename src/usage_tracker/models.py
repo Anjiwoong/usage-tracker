@@ -5,8 +5,25 @@ from datetime import datetime, timedelta, timezone
 import math
 from enum import Enum
 
-SERVICES = ("claude", "codex")
-SERVICE_NAMES = {"claude": "Claude", "codex": "Codex"}
+ANTIGRAVITY_GEMINI = "antigravity_gemini"
+ANTIGRAVITY_THIRD_PARTY = "antigravity_3p"
+ANTIGRAVITY_SERVICES = (ANTIGRAVITY_GEMINI, ANTIGRAVITY_THIRD_PARTY)
+
+SERVICES = ("claude", "codex", *ANTIGRAVITY_SERVICES)
+SERVICE_NAMES = {
+    "claude": "Claude",
+    "codex": "Codex",
+    ANTIGRAVITY_GEMINI: "Antigravity Gemini",
+    ANTIGRAVITY_THIRD_PARTY: "Antigravity Claude·GPT",
+}
+# 메뉴바처럼 좁은 곳에서 같은 아이콘을 쓰는 서비스를 구분하는 짧은 표시
+SERVICE_SHORT_NAMES = {
+    "claude": "Cl",
+    "codex": "Co",
+    ANTIGRAVITY_GEMINI: "AG",
+    ANTIGRAVITY_THIRD_PARTY: "AC",
+}
+SERVICE_TAGS = {ANTIGRAVITY_GEMINI: "G", ANTIGRAVITY_THIRD_PARTY: "CG"}
 
 FIVE_HOUR = "five_hour"
 SEVEN_DAY = "seven_day"
@@ -72,7 +89,22 @@ class ClaudeUsage:
     retry_after_seconds: float | None = None  # 429의 Retry-After(초)
 
 
-Usage = ClaudeUsage | CodexUsage
+@dataclass
+class AntigravityUsage:
+    """Antigravity의 모델 그룹 하나(Gemini 또는 Claude·GPT). 그룹마다 5시간·주간 한도가 따로 있다."""
+
+    five_hour_used_percent: float | None
+    five_hour_reset_seconds: int
+    seven_day_used_percent: float | None
+    seven_day_reset_seconds: int
+    fetched_at: datetime
+    plan_type: str | None = None
+    error: str | None = None
+    five_hour_resets_at: datetime | None = None
+    seven_day_resets_at: datetime | None = None
+
+
+Usage = ClaudeUsage | CodexUsage | AntigravityUsage
 
 
 @dataclass(frozen=True)

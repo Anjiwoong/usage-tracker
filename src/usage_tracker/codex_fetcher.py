@@ -110,12 +110,17 @@ def find_codex_executable() -> str | None:
 
 
 def _codex_from_login_shell() -> str | None:
+    return find_in_login_shell("codex")
+
+
+def find_in_login_shell(command: str) -> str | None:
+    """자동 시작(launchd)처럼 PATH가 짧을 때 로그인 셸의 PATH로 실행 파일을 찾는다."""
     shell = os.environ.get("SHELL") or "/bin/zsh"
     if not os.path.isfile(shell) or not os.access(shell, os.X_OK):
         shell = "/bin/zsh" if os.access("/bin/zsh", os.X_OK) else "/bin/bash"
     try:
         result = subprocess.run(
-            [shell, "-lic", "command -v codex"],
+            [shell, "-lic", f"command -v {command}"],
             capture_output=True,
             text=True,
             timeout=8,

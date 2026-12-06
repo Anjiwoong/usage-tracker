@@ -7,7 +7,7 @@ import pytest
 pytest.importorskip("AppKit")
 pytest.importorskip("rumps")
 
-from tests.helpers import NOW, claude, codex, codex_error  # noqa: E402
+from tests.helpers import NOW, claude, codex, codex_error, sync_antigravity  # noqa: E402
 from usage_tracker.models import Thresholds  # noqa: E402
 from usage_tracker.popover import build_menu_lines, menubar_entries  # noqa: E402
 from usage_tracker.state import StateStore  # noqa: E402
@@ -50,7 +50,7 @@ def test_menubar_attributed_title_builds():
     title = build_menubar_attributed_title(entries)
     text = str(title.string())
     assert text.count("24%") == 2  # 각 서비스의 5시간 값
-    assert [e.service for e in entries] == ["claude", "codex"]  # Claude → Codex
+    assert [e.service for e in entries] == ["claude", "codex", "antigravity_gemini", "antigravity_3p"]
     assert "🟢" not in text
 
 
@@ -84,6 +84,7 @@ def test_refreshing_state_disables_refresh_and_recovers(monkeypatch):
     from usage_tracker import main as app_main
 
     app = app_main.UsageTrackerApp()
+    sync_antigravity(app)
     started = []
     app.refresher._spawn = started.append  # 실제 조회 없이 '진행 중' 상태만 만든다
     app.refresh_now(None)
@@ -102,6 +103,7 @@ def make_app(monkeypatch):
     from usage_tracker import main as app_main
 
     app = app_main.UsageTrackerApp()
+    sync_antigravity(app)
     app.notifier.spawn = lambda fn: fn()  # 테스트에선 동기 실행
     app.notifier.dispatch = lambda fn: fn()
     return app_main, app
@@ -270,3 +272,145 @@ def test_card_views_render_for_every_state():
         rep = view.bitmapImageRepForCachingDisplayInRect_(view.bounds())
         view.cacheDisplayInRect_toBitmapImageRep_(view.bounds(), rep)  # 실제로 그려 본다
         assert view.accessibilityLabel()
+
+
+def test_menubar_selection_submenu_toggles_and_persists(monkeypatch):
+    from tests.helpers import antigravity
+    from usage_tracker.preferences import load_preferences
+
+    app_main, app = make_app(monkeypatch)
+    assert app_main.MENUBAR_SELECT_TITLE in native_titles(app)
+    choices = app._menubar_choices
+    assert list(choices) == ["claude", "codex", "antigravity_gemini", "antigravity_3p"]
+    assert all(choice.state == 1 for choice in choices.values())  # 기본: 모두 표시
+
+    app._apply_results({
+        "claude": claude(24, 10), "codex": codex(52, 10),
+        "antigravity_gemini": antigravity(30, 5), "antigravity_3p": antigravity(7, 1),
+    })
+    assert app.title == "Cl 24%  Co 52%  AG 30%  AC 7%"
+
+    app.toggle_menubar_service(choices["codex"])
+    app.toggle_menubar_service(choices["antigravity_3p"])
+    assert app.title == "Cl 24%  AG 30%"
+    assert choices["codex"].state == 0 and choices["claude"].state == 1
+    assert load_preferences().menubar_services() == ("claude", "antigravity_gemini")
+    # 메뉴의 카드는 메뉴바 선택과 상관없이 모두 보인다
+    assert any(t.startswith("Codex") for t in native_titles(app))
+
+    # 마지막 하나는 끌 수 없다
+    app.toggle_menubar_service(choices["claude"])
+    app.toggle_menubar_service(choices["antigravity_gemini"])
+    assert app.title == "AG 30%"
+    assert choices["antigravity_gemini"].state == 1
+
+    # 다음 실행에도 유지
+    _, again = make_app(monkeypatch)
+    assert again.preferences.menubar_services() == ("antigravity_gemini",)
+    assert again._menubar_choices["claude"].state == 0
+
+
+def test_refresh_now_forces_antigravity_rerun(monkeypatch):
+    _, app = make_app(monkeypatch)
+    app.refresher._spawn = lambda _fn: None
+    app.antigravity_refresher._spawn = lambda _fn: None
+    app.antigravity._cached = {"x": None}
+    app.antigravity._cached_at = 10**9
+    allowed = []
+    for fetch in app.antigravity_fetches.values():
+        monkeypatch.setattr(fetch, "allow_next", lambda: allowed.append(1))
+    app.refresh_now(None)
+    assert app.antigravity._cached_at == float("-inf")
+    assert len(allowed) == 2
+
+
+def test_menubar_title_tags_antigravity_groups():
+    from tests.helpers import antigravity
+    from usage_tracker.menubar_display import EMPTY_TITLE, build_menubar_attributed_title
+
+    store = StateStore()
+    store.update("antigravity_gemini", antigravity(30, 5))
+    store.update("antigravity_3p", antigravity(7, 1))
+    entries = menubar_entries(store, NOW, T, ("antigravity_gemini", "antigravity_3p"))
+    text = str(build_menubar_attributed_title(entries).string())
+    assert " G 30%" in text and " CG 7%" in text
+    assert str(build_menubar_attributed_title([]).string()) == EMPTY_TITLE
+
+
+def test_antigravity_card_builds():
+    from tests.helpers import antigravity
+    from usage_tracker.menu_views import service_card_view
+    from usage_tracker.popover import build_service_card
+
+    store = StateStore()
+    store.update("antigravity_3p", antigravity(100, 40, five_reset=NOW + timedelta(minutes=30)))
+    card = build_service_card(store.get("antigravity_3p"), NOW, T, store.stale_after)
+    assert card.name == "Antigravity Claude·GPT" and card.plan is None
+    assert any("한도 소진" in note.text for note in card.notes)
+    view = service_card_view(card)
+    assert "Antigravity Claude·GPT" in view_text(view)
+
+
+def test_missing_agy_hides_antigravity_until_installed(monkeypatch):
+    from tests.helpers import antigravity
+    from usage_tracker.antigravity_fetcher import NOT_INSTALLED_MESSAGE
+    from usage_tracker.popover import UNAVAILABLE_NOTE
+    from usage_tracker.refresh import error_usage
+
+    _, app = make_app(monkeypatch)
+    missing = {s: error_usage(s, NOT_INSTALLED_MESSAGE) for s in ("antigravity_gemini", "antigravity_3p")}
+    app._apply_results({"claude": claude(24, 10), "codex": codex(52, 10), **missing})
+    assert app.title == "Cl 24%  Co 52%"  # ⚠ 두 개를 늘어놓지 않는다
+    titles = native_titles(app)
+    assert not any(t.startswith(("Antigravity Gemini", "Antigravity Claude")) for t in titles)  # 카드 없음
+    assert sum(UNAVAILABLE_NOTE in t for t in titles) == 1
+    assert app._menubar_choices["antigravity_gemini"].title == "Antigravity Gemini (설치 안 됨)"
+    assert app._menubar_choices["antigravity_gemini"].state == 1  # 선택은 그대로(설치하면 바로 보임)
+
+    app._apply_results({"antigravity_gemini": antigravity(30, 5), "antigravity_3p": antigravity(7, 1)})
+    assert app.title == "Cl 24%  Co 52%  AG 30%  AC 7%"
+    assert app._menubar_choices["antigravity_gemini"].title == "Antigravity Gemini"
+    assert not any(UNAVAILABLE_NOTE in t for t in native_titles(app))
+
+    # 한 번 정상 값을 받은 뒤 사라지면 평소처럼 실패로 보여준다
+    app._apply_results(missing)
+    assert "AG 30%" in app.title
+
+
+def test_last_visible_choice_is_disabled(monkeypatch):
+    _, app = make_app(monkeypatch)
+    for service in ("codex", "antigravity_gemini", "antigravity_3p"):
+        app.toggle_menubar_service(app._menubar_choices[service])
+    last = app._menubar_choices["claude"]
+    assert last.callback is None  # 회색으로 보인다
+    assert app._menubar_choices["codex"].callback is not None
+    app.toggle_menubar_service(app._menubar_choices["codex"])
+    assert last.callback is not None
+
+
+def test_slow_antigravity_does_not_hold_back_claude_codex(monkeypatch):
+    _, app = make_app(monkeypatch)
+    pending = []
+    app.refresher._spawn = pending.append
+    app.antigravity_refresher._spawn = lambda _work: None  # agy가 끝나지 않는 중
+    app.refresh_now(None)
+    assert app.refreshing
+    app.refresher._finish(app.refresher._generation, {"claude": claude(41, 10), "codex": codex(52, 10)})
+    assert app.title.startswith("Cl 41%  Co 52%")
+    assert app.refreshing  # Antigravity는 아직 진행 중
+
+
+def test_last_visible_check_uses_what_menubar_actually_shows(monkeypatch):
+    from usage_tracker.antigravity_fetcher import NOT_INSTALLED_MESSAGE
+    from usage_tracker.refresh import error_usage
+
+    _, app = make_app(monkeypatch)
+    app.toggle_menubar_service(app._menubar_choices["codex"])
+    missing = {s: error_usage(s, NOT_INSTALLED_MESSAGE) for s in ("antigravity_gemini", "antigravity_3p")}
+    app._apply_results({"claude": claude(24, 10), **missing})
+    assert app.title == "Cl 24%"
+    claude_choice = app._menubar_choices["claude"]
+    assert claude_choice.callback is None  # 끄면 설치 안 된 ⚠ 두 개만 남는다
+    app.toggle_menubar_service(claude_choice)
+    assert app.title == "Cl 24%"
+    assert app._menubar_choices["antigravity_gemini"].callback is not None  # 안 보이는 쪽은 끌 수 있다
