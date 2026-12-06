@@ -398,3 +398,19 @@ def test_slow_antigravity_does_not_hold_back_claude_codex(monkeypatch):
     app.refresher._finish(app.refresher._generation, {"claude": claude(41, 10), "codex": codex(52, 10)})
     assert app.title.startswith("Cl 41%  Co 52%")
     assert app.refreshing  # Antigravity는 아직 진행 중
+
+
+def test_last_visible_check_uses_what_menubar_actually_shows(monkeypatch):
+    from usage_tracker.antigravity_fetcher import NOT_INSTALLED_MESSAGE
+    from usage_tracker.refresh import error_usage
+
+    _, app = make_app(monkeypatch)
+    app.toggle_menubar_service(app._menubar_choices["codex"])
+    missing = {s: error_usage(s, NOT_INSTALLED_MESSAGE) for s in ("antigravity_gemini", "antigravity_3p")}
+    app._apply_results({"claude": claude(24, 10), **missing})
+    assert app.title == "Cl 24%"
+    claude_choice = app._menubar_choices["claude"]
+    assert claude_choice.callback is None  # 끄면 설치 안 된 ⚠ 두 개만 남는다
+    app.toggle_menubar_service(claude_choice)
+    assert app.title == "Cl 24%"
+    assert app._menubar_choices["antigravity_gemini"].callback is not None  # 안 보이는 쪽은 끌 수 있다

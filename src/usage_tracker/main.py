@@ -190,19 +190,31 @@ class UsageTrackerApp(rumps.App):
 
     # ------------------------------------------------------------ 메뉴바 표시 선택
 
-    def _sync_menubar_choices(self) -> None:
+    def _can_hide(self, service: str) -> bool:
+        """끄고 나서도 메뉴바에 실제로 보일(설치된) 서비스가 남는지. 메뉴바에 보이는 것 기준으로 판단한다."""
         chosen = self.preferences.menubar_services()
+        if service not in chosen:
+            return True
+        rest = tuple(s for s in chosen if s != service)
+        if not rest:
+            return False
+        if any(not is_unavailable(self.state.get(s)) for s in rest):
+            return True
+        # 남는 것이 모두 설치되지 않은 서비스: 지금도 그것만 보이는 상황(전부 미설치)일 때만 허용한다.
+        return all(is_unavailable(self.state.get(s)) for s in chosen)
+
+    def _sync_menubar_choices(self) -> None:
         for service, choice in self._menubar_choices.items():
             choice.state = 1 if self.preferences.menubar_visible(service) else 0
             name = SERVICE_NAMES[service]
             choice.title = f"{name} (설치 안 됨)" if is_unavailable(self.state.get(service)) else name
             # 마지막 하나는 끌 수 없다는 것을 회색으로 보여준다.
-            choice.set_callback(None if chosen == (service,) else self.toggle_menubar_service)
+            choice.set_callback(self.toggle_menubar_service if self._can_hide(service) else None)
 
     def toggle_menubar_service(self, sender) -> None:
         service = sender.service
         visible = not self.preferences.menubar_visible(service)
-        if not visible and self.preferences.menubar_services() == (service,):
+        if not visible and not self._can_hide(service):
             return  # 마지막 하나는 끄지 않는다(메뉴바에 아무것도 없으면 상태를 볼 수 없다)
         self.preferences = self.preferences.with_menubar_visible(service, visible)
         save_preferences(self.preferences)
