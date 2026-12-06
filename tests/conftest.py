@@ -200,6 +200,13 @@ def _reset_codex_cache():
 
 
 @pytest.fixture(autouse=True)
+def _no_real_agy(monkeypatch):
+    """실제 PATH의 agy를 찾지 않게 한다(앱을 만드는 테스트가 실제 CLI를 실행하지 않게).
+    실행 파일 찾기를 시험하는 테스트는 원래 함수를 직접 쓴다."""
+    monkeypatch.setattr("usage_tracker.antigravity_fetcher.find_agy_executable", lambda: None)
+
+
+@pytest.fixture(autouse=True)
 def _isolated_preferences(monkeypatch, tmp_path):
     """메뉴바 표시 설정은 테스트마다 빈 임시 파일에서 시작한다(테스트끼리 섞이지 않게)."""
     monkeypatch.setattr(

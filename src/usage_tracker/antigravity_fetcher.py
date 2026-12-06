@@ -56,22 +56,30 @@ def find_agy_executable() -> str | None:
     return find_in_login_shell(AGY_COMMAND)
 
 
+# 못 찾았다는 결과도 잠시 기억한다. 설치하지 않은 사람에게 매 주기 로그인 셸을 띄우지 않게.
+MISSING_RECHECK_SECONDS = 30 * 60
+
 _cached_executable: str | None = None
+_missing_until: float | None = None
 
 
-def resolve_agy_executable() -> str | None:
-    global _cached_executable
+def resolve_agy_executable(clock: Callable[[], float] = time.monotonic) -> str | None:
+    global _cached_executable, _missing_until
     cached = _cached_executable
     if cached and os.path.isfile(cached) and os.access(cached, os.X_OK):
         return cached
+    if _missing_until is not None and clock() < _missing_until:
+        return None
     found = find_agy_executable()
     _cached_executable = found if found and os.path.isabs(found) else None
+    _missing_until = None if found else clock() + MISSING_RECHECK_SECONDS
     return found
 
 
 def clear_agy_executable_cache() -> None:
-    global _cached_executable
+    global _cached_executable, _missing_until
     _cached_executable = None
+    _missing_until = None
 
 
 # ---------------------------------------------------------------- 응답 해석
@@ -230,18 +238,23 @@ class AntigravityFetcher:
         self._lock = threading.Lock()
         self._cached: dict[str, AntigravityUsage] | None = None
         self._cached_at = 0.0
+        self._generation = 0  # invalidate()마다 증가. 실행 중에 무효화되면 그 결과는 나눠 쓰지 않는다
 
     def fetch_group(self, service: str) -> AntigravityUsage:
         with self._lock:
             if self._cached is None or self._clock() - self._cached_at >= self._share_seconds:
+                generation = self._generation
                 self._cached = self._fetch_all()
-                self._cached_at = self._clock()
+                self._cached_at = self._clock() if generation == self._generation else -math.inf
             return self._cached[service]
 
     def invalidate(self) -> None:
-        """수동 새로고침: 다음 조회는 나눠 쓰던 결과 대신 CLI를 다시 실행한다."""
+        """수동 새로고침: 다음 조회는 나눠 쓰던 결과 대신 CLI를 다시 실행하고, 실행 파일도 다시 찾는다."""
         # 조회 중에는 잠금을 오래 잡고 있으므로(메인 스레드가 기다리지 않게) 잠금 없이 표시만 한다.
+        self._generation += 1
         self._cached_at = -math.inf
+        global _missing_until
+        _missing_until = None
 
     def fetcher_for(self, service: str) -> Callable[[], AntigravityUsage]:
         return lambda: self.fetch_group(service)

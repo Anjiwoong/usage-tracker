@@ -12,6 +12,7 @@ from usage_tracker.models import ANTIGRAVITY_GEMINI, ANTIGRAVITY_THIRD_PARTY, di
 from usage_tracker.refresh import ThrottledFetch, error_usage
 
 FIXTURE = Path(__file__).parent / "fixtures" / "agy_usage.json"
+REAL_FIND = af.find_agy_executable  # conftest가 테스트마다 바꾸기 전의 원래 함수
 
 
 def fixture_payload() -> dict:
@@ -210,7 +211,7 @@ def test_executable_falls_back_to_local_bin(monkeypatch, tmp_path):
     monkeypatch.setattr(af.shutil, "which", lambda _name: None)
     monkeypatch.setattr(af.Path, "home", classmethod(lambda cls: tmp_path))
     monkeypatch.setattr(af, "find_in_login_shell", lambda _name: pytest.fail("로그인 셸까지 가면 안 됨"))
-    assert af.find_agy_executable() == str(exe)
+    assert REAL_FIND() == str(exe)
 
 
 def test_executable_is_cached(monkeypatch, agy):
@@ -229,3 +230,35 @@ def test_throttled_fetch_and_error_usage_for_antigravity(monkeypatch, agy):
     assert throttled() is None  # 주기 안에서는 건너뜀
     err = error_usage(ANTIGRAVITY_THIRD_PARTY, "x")
     assert type(err).__name__ == "AntigravityUsage" and err.error == "x"
+
+
+def test_missing_executable_is_remembered_for_a_while(monkeypatch):
+    calls = []
+    monkeypatch.setattr(af, "find_agy_executable", lambda: calls.append(1) and None)
+    clock = [0.0]
+    assert af.resolve_agy_executable(lambda: clock[0]) is None
+    clock[0] = af.MISSING_RECHECK_SECONDS - 1
+    assert af.resolve_agy_executable(lambda: clock[0]) is None
+    assert len(calls) == 1  # 매 주기 로그인 셸을 띄우지 않는다
+    clock[0] = af.MISSING_RECHECK_SECONDS + 1
+    af.resolve_agy_executable(lambda: clock[0])
+    assert len(calls) == 2
+    af.AntigravityFetcher().invalidate()  # 수동 새로고침은 바로 다시 찾는다
+    af.resolve_agy_executable(lambda: clock[0])
+    assert len(calls) == 3
+
+
+def test_invalidate_during_run_is_not_lost(monkeypatch, agy):
+    fetcher = af.AntigravityFetcher()
+    runs = []
+
+    def run(args, **kwargs):
+        runs.append(1)
+        if len(runs) == 1:
+            fetcher.invalidate()  # 실행 도중 수동 새로고침
+        return subprocess.CompletedProcess(args, 0, FIXTURE.read_bytes(), b"")
+
+    install(monkeypatch, run)
+    fetcher.fetch_group(ANTIGRAVITY_GEMINI)
+    fetcher.fetch_group(ANTIGRAVITY_GEMINI)
+    assert len(runs) == 2

@@ -28,9 +28,13 @@ from usage_tracker.popover import (
     format_recovery,
     format_reset,
     menubar_entries,
+    UNAVAILABLE_NOTE,
+    is_unavailable,
+    menu_states,
     menubar_tooltip,
     safe_service_lines,
     utcnow,
+    visible_menubar_services,
 )
 from usage_tracker.refresh import RefreshCoordinator, ThrottledFetch
 from usage_tracker.state import STALE_AFTER, StateStore
@@ -112,7 +116,13 @@ class UsageTrackerApp(rumps.App):
             for service in ANTIGRAVITY_SERVICES
         }
         self.refresher = RefreshCoordinator(
-            fetchers={"claude": self.claude_fetch, "codex": CodexFetcher().fetch, **self.antigravity_fetches},
+            fetchers={"claude": self.claude_fetch, "codex": CodexFetcher().fetch},
+            on_result=self._apply_results,
+            dispatch=AppHelper.callAfter,
+        )
+        # agy는 실행마다 몇 초(최악 시간 초과까지) 걸린다. 따로 조율해 Claude·Codex 반영을 늦추지 않는다.
+        self.antigravity_refresher = RefreshCoordinator(
+            fetchers=dict(self.antigravity_fetches),
             on_result=self._apply_results,
             dispatch=AppHelper.callAfter,
         )
@@ -181,8 +191,13 @@ class UsageTrackerApp(rumps.App):
     # ------------------------------------------------------------ 메뉴바 표시 선택
 
     def _sync_menubar_choices(self) -> None:
+        chosen = self.preferences.menubar_services()
         for service, choice in self._menubar_choices.items():
             choice.state = 1 if self.preferences.menubar_visible(service) else 0
+            name = SERVICE_NAMES[service]
+            choice.title = f"{name} (설치 안 됨)" if is_unavailable(self.state.get(service)) else name
+            # 마지막 하나는 끌 수 없다는 것을 회색으로 보여준다.
+            choice.set_callback(None if chosen == (service,) else self.toggle_menubar_service)
 
     def toggle_menubar_service(self, sender) -> None:
         service = sender.service
@@ -196,8 +211,16 @@ class UsageTrackerApp(rumps.App):
 
     def _request_refresh(self) -> None:
         # 진행 중이면 새로 시작하지 않는다. 화면은 매번 다시 그려 카운트다운을 현재 시각에 맞춘다.
-        self.refresher.request()
+        for refresher in (self.refresher, self.antigravity_refresher):
+            try:
+                refresher.request()
+            except Exception as exc:  # noqa: BLE001 — 한쪽 시작 실패가 다른 쪽을 막지 않게
+                print(f"[usage-tracker] 조회 시작 실패: {exc!r}", file=sys.stderr)
         self._render()
+
+    @property
+    def refreshing(self) -> bool:
+        return self.refresher.running or self.antigravity_refresher.running
 
     def _apply_results(self, results: dict[str, Usage]) -> None:
         """메인 스레드에서 실행된다."""
@@ -230,8 +253,8 @@ class UsageTrackerApp(rumps.App):
 
     def _render(self) -> None:
         now = utcnow()
-        refreshing = self.refresher.running
-        visible = self.preferences.menubar_services()
+        refreshing = self.refreshing
+        visible = visible_menubar_services(self.state, self.preferences.menubar_services())
         apply_menubar_display(
             self,
             menubar_entries(self.state, now, self.thresholds, visible),
@@ -248,13 +271,13 @@ class UsageTrackerApp(rumps.App):
 
     def _menu_needs_update(self) -> None:
         if not self._menu_open:
-            self._render_menu(utcnow(), self.refresher.running)
+            self._render_menu(utcnow(), self.refreshing)
 
     def _menu_closed(self) -> None:
         self._menu_open = False
         if self._menu_pending:
             self._menu_pending = False
-            self._render_menu(utcnow(), self.refresher.running)
+            self._render_menu(utcnow(), self.refreshing)
 
     def _render_menu(self, now, refreshing: bool) -> None:
         try:
@@ -265,6 +288,7 @@ class UsageTrackerApp(rumps.App):
             items = self._text_items(now, refreshing)
 
         self._update_refresh_item(refreshing)
+        self._sync_menubar_choices()
         items += [
             ("refresh", self._refresh_item),
             ("menubar-select", self._menubar_item),
@@ -277,11 +301,14 @@ class UsageTrackerApp(rumps.App):
 
     def _card_items(self, now, refreshing: bool) -> list[tuple[str, rumps.MenuItem | None]]:
         items: list[tuple[str, rumps.MenuItem | None]] = []
-        for state in self.state.services():
+        states, hid_unavailable = menu_states(self.state)
+        for state in states:
             if items:
                 items.append((f"sep-{state.service}", None))
             items += self._service_items(state, now)
         items.append(("sep-footer", None))
+        if hid_unavailable:
+            items.append(("unavailable", view_menu_item(note_view(CardNote("info", UNAVAILABLE_NOTE)))))
         if self.notifier.last_error:
             note = CardNote("error", "알림 사용 불가 — README의 알림 설정 참고")
             items.append(("notify-error", view_menu_item(note_view(note))))

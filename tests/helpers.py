@@ -86,3 +86,9 @@ def antigravity(
         five_hour_resets_at=five_reset,
         seven_day_resets_at=week_reset,
     )
+
+
+def sync_antigravity(app) -> None:
+    """앱의 Antigravity 조회를 동기로 바꾼다(앱 루프가 없어 결과 반영이 오지 않으면 '진행 중'에 머문다)."""
+    app.antigravity_refresher._spawn = lambda work: work()
+    app.antigravity_refresher._dispatch = lambda fn: fn()

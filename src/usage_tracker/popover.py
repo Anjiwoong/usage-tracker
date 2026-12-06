@@ -7,9 +7,11 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Iterable
 
+from usage_tracker.antigravity_fetcher import NOT_INSTALLED_MESSAGE as AGY_NOT_INSTALLED
 from usage_tracker.claude_fetcher import format_claude_plan
 from usage_tracker.codex_fetcher import format_plan_label
 from usage_tracker.models import (
+    ANTIGRAVITY_SERVICES,
     SERVICE_NAMES,
     SERVICE_SHORT_NAMES,
     SERVICE_TAGS,
@@ -384,6 +386,35 @@ def footer_text(store: StateStore, now: datetime, poll_interval: int, refreshing
     return f"확인 {format_local_time(store.last_refresh_at)} · {auto}"
 
 
+# ---------------------------------------------------------------- 설치되지 않은 서비스
+
+UNAVAILABLE_NOTE = "Antigravity CLI(agy) 없음 — 설치하면 자동으로 표시됩니다"
+
+
+def is_unavailable(state: ServiceState) -> bool:
+    """CLI가 없어 한 번도 조회하지 못한 Antigravity 그룹. 쓰지 않는 사람에게 ⚠를 늘어놓지 않는다.
+    한 번이라도 정상 값을 받았다면(설치 후 삭제 등) 평소처럼 실패를 보여준다."""
+    return (
+        state.service in ANTIGRAVITY_SERVICES
+        and state.last_good is None
+        and state.last_error == AGY_NOT_INSTALLED
+    )
+
+
+def menu_states(store: StateStore) -> tuple[list[ServiceState], bool]:
+    """메뉴에 카드로 보일 서비스와, 설치되지 않아 뺀 서비스가 있는지."""
+    states = store.services()
+    shown = [state for state in states if not is_unavailable(state)]
+    return shown, len(shown) != len(states)
+
+
+def visible_menubar_services(store: StateStore, chosen: Iterable[str]) -> tuple[str, ...]:
+    """고른 서비스 중 메뉴바에 실제로 둘 것. 설치되지 않은 서비스는 빼되, 다 빠지면 고른 대로 둔다."""
+    chosen = tuple(chosen)
+    available = tuple(s for s in chosen if not is_unavailable(store.get(s)))
+    return available or chosen
+
+
 def build_menu_lines(
     store: StateStore,
     now: datetime,
@@ -393,11 +424,14 @@ def build_menu_lines(
     notification_error: str | None = None,
 ) -> list[MenuLine]:
     lines: list[MenuLine] = []
-    for state in store.services():
+    states, hid_unavailable = menu_states(store)
+    for state in states:
         if lines:
             lines.append(SEPARATOR)
         lines.extend(safe_service_lines(state, now, thresholds, store.stale_after))
     lines.append(SEPARATOR)
+    if hid_unavailable:
+        lines.append(MenuLine("info", UNAVAILABLE_NOTE, dimmed=True))
     if notification_error:
         lines.append(MenuLine("error", "⚠ 알림 사용 불가 — README의 알림 설정 참고"))
     lines.append(MenuLine("footer", footer_text(store, now, poll_interval, refreshing), dimmed=True))
