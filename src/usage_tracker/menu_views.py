@@ -185,7 +185,19 @@ def _add_header(root: NSView, card: ServiceCard, y: float, width: float) -> floa
         plan_font = NSFont.systemFontOfSize_weight_(12, NSFontWeightRegular)
         plan_frame = NSMakeRect(x, y + 1, max(plan_end - x, 0), ICON - 1)
         root.addSubview_(_label(card.plan, plan_font, NSColor.secondaryLabelColor(), plan_frame))
-    return y + ICON + 10
+    y += ICON + 10
+    if card.account:
+        y -= 6
+        icon = _symbol("person.crop.circle", NSColor.tertiaryLabelColor(), NSMakeRect(PAD_X + 2, y + 1, 12, 12))
+        if icon is not None:
+            root.addSubview_(icon)
+        text_x = PAD_X + 19
+        root.addSubview_(
+            _label(card.account, NSFont.systemFontOfSize_(11), NSColor.secondaryLabelColor(),
+                   NSMakeRect(text_x, y, width - text_x - PAD_X, 14))
+        )
+        y += 14 + 8
+    return y
 
 
 def _add_row(root: NSView, row: CardRow, y: float, width: float, dimmed: bool) -> float:
@@ -291,6 +303,8 @@ def footer_view(text: str, width: float = CARD_WIDTH) -> NSView:
 
 def _accessibility_text(card: ServiceCard) -> str:
     parts = [card.name + (f" {card.plan}" if card.plan else "")]
+    if card.account:
+        parts.append(f"계정 {card.account}")
     if card.badge:
         parts.append(card.badge)
     for row in card.rows:

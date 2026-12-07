@@ -51,6 +51,41 @@ def claude_config_dir() -> Path:
     return Path(configured) if configured else Path.home() / ".claude"
 
 
+def claude_settings_paths() -> list[Path]:
+    """로그인 계정 정보(oauthAccount)가 있는 Claude Code 설정 파일 후보."""
+    configured = os.environ.get("CLAUDE_CONFIG_DIR")
+    paths = [Path(configured) / ".claude.json"] if configured else []
+    paths.append(Path.home() / ".claude.json")
+    return paths
+
+
+_account_cache: dict[Path, tuple[float, str | None]] = {}
+
+
+def load_claude_account() -> str | None:
+    """로그인한 계정 이메일. 설정 파일이 커서 수정 시각이 같으면 다시 읽지 않는다. 실패하면 None."""
+    for path in claude_settings_paths():
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            continue
+        cached = _account_cache.get(path)
+        if cached is not None and cached[0] == mtime:
+            email = cached[1]
+        else:
+            email = None
+            try:
+                account = json.loads(path.read_text()).get("oauthAccount")
+                value = account.get("emailAddress") if isinstance(account, dict) else None
+                email = value.strip() if isinstance(value, str) and value.strip() else None
+            except (OSError, ValueError, AttributeError):
+                pass
+            _account_cache[path] = (mtime, email)
+        if email:
+            return email
+    return None
+
+
 def credentials_paths() -> list[Path]:
     """$CLAUDE_CONFIG_DIR/.credentials.json → ~/.claude/.credentials.json 순서."""
     default = Path.home() / ".claude" / ".credentials.json"
@@ -277,7 +312,11 @@ class ClaudeFetcher:
             with httpx.Client(timeout=15.0) as client:
                 response = client.get(CLAUDE_USAGE_URL, headers=headers)
                 response.raise_for_status()
-                return replace(parse_claude_usage(response.json()), plan_type=lookup.plan_type)
+                return replace(
+                    parse_claude_usage(response.json()),
+                    plan_type=lookup.plan_type,
+                    account=load_claude_account(),
+                )
         except httpx.HTTPStatusError as exc:
             status = exc.response.status_code if exc.response is not None else "unknown"
             usage = _error(now, _status_message(status))

@@ -206,6 +206,22 @@ def parse_agy_usage(payload: object, now: datetime | None = None) -> dict[str, A
     return results
 
 
+# ---------------------------------------------------------------- 계정
+
+
+def google_accounts_path() -> Path:
+    return Path.home() / ".gemini" / "google_accounts.json"
+
+
+def load_agy_account() -> str | None:
+    """agy가 로그인한 Google 계정(~/.gemini/google_accounts.json의 active). 실패하면 None."""
+    try:
+        active = json.loads(google_accounts_path().read_text()).get("active")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return active.strip() if isinstance(active, str) and active.strip() else None
+
+
 # ---------------------------------------------------------------- 조회
 
 
@@ -307,8 +323,12 @@ class AntigravityFetcher:
             detail = _short(stderr or stdout) or f"종료 코드 {result.returncode}"
             return all_error(f"Antigravity 오류: {detail}")
         try:
-            return parse_agy_usage(payload, now)
+            results = parse_agy_usage(payload, now)
         except (ValueError, TypeError, AttributeError, KeyError):
             if _looks_like_auth(stderr):
                 return all_error(LOGIN_MESSAGE)
             return all_error("Antigravity 응답 형식을 읽을 수 없음")
+        account = load_agy_account()
+        for usage in results.values():
+            usage.account = account
+        return results

@@ -262,3 +262,13 @@ def test_invalidate_during_run_is_not_lost(monkeypatch, agy):
     fetcher.fetch_group(ANTIGRAVITY_GEMINI)
     fetcher.fetch_group(ANTIGRAVITY_GEMINI)
     assert len(runs) == 2
+
+
+def test_fetch_attaches_account_to_both_groups(monkeypatch, agy, tmp_path):
+    install(monkeypatch, FakeRun(FIXTURE.read_bytes()))
+    accounts = tmp_path / "google_accounts.json"
+    accounts.write_text('{"active": "me@gmail.com", "old": []}')
+    monkeypatch.setattr(af, "google_accounts_path", lambda: accounts)
+    fetcher = af.AntigravityFetcher()
+    assert fetcher.fetch_group(ANTIGRAVITY_GEMINI).account == "me@gmail.com"
+    assert fetcher.fetch_group(ANTIGRAVITY_THIRD_PARTY).account == "me@gmail.com"

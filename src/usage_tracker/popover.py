@@ -231,6 +231,9 @@ def build_service_lines(
     suffix = STATUS_SUFFIX[status]
     header_text = f"{title}  ·  {suffix}" if suffix else title
     lines = [MenuLine("header", header_text, service=state.service)]
+    account = state.last_good.account if state.last_good is not None else None
+    if account:
+        lines.append(MenuLine("info", INDENT + account, service=state.service, dimmed=True))
 
     dimmed = status in (ServiceStatus.ERROR, ServiceStatus.STALE)
     if state.last_good is not None:
@@ -307,6 +310,7 @@ class ServiceCard:
     dimmed: bool
     rows: tuple[CardRow, ...]
     notes: tuple[CardNote, ...]
+    account: str | None = None
 
 
 def _strip_symbol(text: str) -> str:
@@ -368,6 +372,7 @@ def build_service_card(
         dimmed=dimmed,
         rows=tuple(rows),
         notes=tuple(notes),
+        account=usage.account if usage is not None else None,
     )
 
 

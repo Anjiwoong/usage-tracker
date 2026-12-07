@@ -1,5 +1,5 @@
 """AppKit/rumps로 실제 메뉴 항목과 메뉴바 제목을 만들어 보는 스모크 테스트(앱 루프는 돌리지 않음)."""
-
+from dataclasses import replace
 from datetime import timedelta
 
 import pytest
@@ -264,6 +264,9 @@ def test_card_views_render_for_every_state():
     odd = StateStore()
     odd.update("claude", claude(float("nan"), 130))
     states.append(odd.get("claude"))
+    with_account = StateStore()
+    with_account.update("claude", replace(claude(), account="a-very-long-address@example.com"))
+    states.append(with_account.get("claude"))
     for state in states:
         card = build_service_card(state, NOW + timedelta(minutes=1), T, store.stale_after)
         view = service_card_view(card)
@@ -414,3 +417,30 @@ def test_last_visible_check_uses_what_menubar_actually_shows(monkeypatch):
     app.toggle_menubar_service(claude_choice)
     assert app.title == "Cl 24%"
     assert app._menubar_choices["antigravity_gemini"].callback is not None  # 안 보이는 쪽은 끌 수 있다
+
+
+def test_account_switch_submenu_opens_login_and_refreshes_on_change(monkeypatch):
+    app_main, app = make_app(monkeypatch)
+    assert app_main.ACCOUNT_SWITCH_TITLE in native_titles(app)
+    assert list(app._account_choices) == ["claude", "codex", "antigravity"]
+
+    opened, scheduled, refreshed = [], [], []
+    monkeypatch.setattr(app_main, "open_login_terminal", lambda provider, current=None: opened.append(provider))
+    monkeypatch.setattr(app_main, "current_account", lambda provider: None)
+    accounts = {"codex": "old"}
+    monkeypatch.setattr(
+        app_main, "AccountWatcher",
+        lambda provider, checks: __import__("usage_tracker.account_switch", fromlist=["x"]).AccountWatcher(
+            provider, checks=checks, marker=lambda p: accounts[p]
+        ),
+    )
+    app._call_later = lambda delay, fn: scheduled.append(fn)
+    monkeypatch.setattr(app, "refresh_now", lambda sender: refreshed.append(sender))
+
+    app.switch_account(app._account_choices["codex"])
+    assert opened == ["codex"] and len(scheduled) == 1
+    scheduled.pop()()  # 아직 그대로 → 다시 예약
+    assert len(scheduled) == 1 and refreshed == []
+    accounts["codex"] = "new"
+    scheduled.pop()()
+    assert refreshed == [None] and scheduled == []

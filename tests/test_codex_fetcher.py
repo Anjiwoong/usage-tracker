@@ -315,15 +315,19 @@ req = read()
 assert req["method"] == "account/rateLimits/read"
 sys.stdout.write(json.dumps({"id": req["id"], "result": RESULT}) + "\n")
 sys.stdout.flush()
+account = read()
+assert account["method"] == "account/read"
+sys.stdout.write(json.dumps({"id": account["id"], "result": ACCOUNT}) + "\n")
+sys.stdout.flush()
 sys.stdin.readline()
 '''
 
 
-def make_server(tmp_path, result: dict) -> tuple[Path, Path]:
+def make_server(tmp_path, result: dict, account: dict | None = None) -> tuple[Path, Path]:
     log = tmp_path / "received.jsonl"
     script = tmp_path / "codex"
     script.write_text(
-        f"#!{sys.executable}\nimport sys\nsys.argv = [sys.argv[0], {str(log)!r}]\nRESULT = {result!r}\n"
+        f"#!{sys.executable}\nimport sys\nsys.argv = [sys.argv[0], {str(log)!r}]\nRESULT = {result!r}\nACCOUNT = {account or {}!r}\n"
         + FAKE_SERVER
     )
     script.chmod(0o755)
@@ -340,7 +344,29 @@ def test_fetch_sends_initialized_before_rate_limits(monkeypatch, tmp_path):
     assert usage.error is None
     assert usage.five_hour_used_percent == 52.0
     methods = [json.loads(line).get("method") for line in log.read_text().splitlines()]
-    assert methods == ["initialize", "initialized", "account/rateLimits/read"]
+    assert methods == ["initialize", "initialized", "account/rateLimits/read", "account/read"]
+
+
+def test_fetch_reads_account_email(monkeypatch, tmp_path):
+    account = {"account": {"type": "chatgpt", "email": "me@example.com", "planType": "team"}}
+    script, _ = make_server(tmp_path, json.loads(FIXTURE.read_text()), account)
+    monkeypatch.setattr("usage_tracker.codex_fetcher.find_codex_executable", lambda: str(script))
+
+    usage = CodexFetcher(timeout=5).fetch()
+
+    assert usage.error is None
+    assert usage.account == "me@example.com"
+
+
+def test_fetch_without_account_keeps_usage(monkeypatch, tmp_path):
+    script, _ = make_server(tmp_path, json.loads(FIXTURE.read_text()), {"account": None})
+    monkeypatch.setattr("usage_tracker.codex_fetcher.find_codex_executable", lambda: str(script))
+
+    usage = CodexFetcher(timeout=5).fetch()
+
+    assert usage.error is None
+    assert usage.five_hour_used_percent == 52.0
+    assert usage.account is None
 
 
 def test_fetch_with_stalled_server_times_out_and_coordinator_recovers(monkeypatch, tmp_path):

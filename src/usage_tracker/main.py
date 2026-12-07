@@ -8,6 +8,14 @@ import rumps
 from Foundation import NSObject
 from PyObjCTools import AppHelper
 
+from usage_tracker.account_switch import (
+    ANTIGRAVITY as LOGIN_ANTIGRAVITY,
+    LOGIN_PROVIDERS,
+    PROVIDERS as LOGIN_PROVIDER_KEYS,
+    AccountWatcher,
+    current_account,
+    open_login_terminal,
+)
 from usage_tracker.alerts import Alert, AlertService
 from usage_tracker.antigravity_fetcher import AntigravityFetcher
 from usage_tracker.claude_fetcher import ClaudeFetcher
@@ -44,6 +52,9 @@ REFRESHING_TITLE = "새로고침 중…"
 TEST_NOTIFICATION_TITLE = "알림 테스트"
 SETTINGS_TITLE = "설정 안내…"
 MENUBAR_SELECT_TITLE = "메뉴바에 표시"
+ACCOUNT_SWITCH_TITLE = "계정 전환"
+ACCOUNT_WATCH_SECONDS = 5  # 터미널을 띄운 뒤 로그인이 바뀌었는지 보는 간격
+ACCOUNT_WATCH_CHECKS = 120  # 10분 동안 지켜본다
 QUIT_TITLE = "종료"
 WAKE_REFRESH_DELAY_SECONDS = 5  # 잠자기 직후엔 네트워크가 아직 없어 실패하기 쉽다
 
@@ -140,9 +151,19 @@ class UsageTrackerApp(rumps.App):
             self._menubar_choices[service] = choice
             self._menubar_item[service] = choice
         self._sync_menubar_choices()
+        self._account_item = rumps.MenuItem(ACCOUNT_SWITCH_TITLE)
+        self._account_choices: dict[str, rumps.MenuItem] = {}
+        for provider in LOGIN_PROVIDER_KEYS:
+            choice = rumps.MenuItem(f"{LOGIN_PROVIDERS[provider].name} 로그인…", callback=self.switch_account)
+            choice.provider = provider
+            self._account_choices[provider] = choice
+            self._account_item[provider] = choice
+        self._account_watchers: dict[str, AccountWatcher] = {}
+        self._sync_account_choices()
         for item, symbol in (
             (self._refresh_item, "arrow.clockwise"),
             (self._menubar_item, "menubar.rectangle"),
+            (self._account_item, "person.crop.circle"),
             (self._test_item, "bell"),
             (self._settings_item, "gearshape"),
             (self._quit_item, "power"),
@@ -220,6 +241,54 @@ class UsageTrackerApp(rumps.App):
         save_preferences(self.preferences)
         self._sync_menubar_choices()
         self._render()
+
+    # ------------------------------------------------------------ 계정 전환
+
+    def _sync_account_choices(self) -> None:
+        agy_missing = all(is_unavailable(self.state.get(s)) for s in ANTIGRAVITY_SERVICES)
+        choice = self._account_choices[LOGIN_ANTIGRAVITY]
+        name = LOGIN_PROVIDERS[LOGIN_ANTIGRAVITY].name
+        choice.title = f"{name} 로그인… (설치 안 됨)" if agy_missing else f"{name} 로그인…"
+        choice.set_callback(None if agy_missing else self.switch_account)
+
+    def switch_account(self, sender) -> None:
+        provider = sender.provider
+        error = open_login_terminal(provider, current=self._shown_account(provider) or current_account(provider))
+        if error is not None:
+            rumps.alert(f"{LOGIN_PROVIDERS[provider].name} 계정 전환", error)
+            return
+        self._account_watchers[provider] = AccountWatcher(provider, checks=ACCOUNT_WATCH_CHECKS)
+        self._schedule_account_watch(provider)
+
+    def _shown_account(self, provider: str) -> str | None:
+        """카드에 보이고 있는 계정(Codex는 이것으로만 알 수 있다)."""
+        services = ANTIGRAVITY_SERVICES if provider == LOGIN_ANTIGRAVITY else (provider,)
+        for service in services:
+            usage = self.state.get(service).last_good
+            if usage is not None and usage.account:
+                return usage.account
+        return None
+
+    def _schedule_account_watch(self, provider: str) -> None:
+        try:
+            self._call_later(ACCOUNT_WATCH_SECONDS, lambda: self._watch_account(provider))
+        except Exception:  # noqa: BLE001 — 못 지켜보면 다음 자동 갱신 때 반영된다
+            self._account_watchers.pop(provider, None)
+
+    def _watch_account(self, provider: str) -> None:
+        watcher = self._account_watchers.get(provider)
+        if watcher is None:
+            return
+        try:
+            outcome = watcher.check()
+        except Exception:  # noqa: BLE001
+            outcome = False
+        if outcome is None:
+            self._schedule_account_watch(provider)
+            return
+        self._account_watchers.pop(provider, None)
+        if outcome:
+            self.refresh_now(None)
 
     def _request_refresh(self) -> None:
         # 진행 중이면 새로 시작하지 않는다. 화면은 매번 다시 그려 카운트다운을 현재 시각에 맞춘다.
@@ -301,9 +370,11 @@ class UsageTrackerApp(rumps.App):
 
         self._update_refresh_item(refreshing)
         self._sync_menubar_choices()
+        self._sync_account_choices()
         items += [
             ("refresh", self._refresh_item),
             ("menubar-select", self._menubar_item),
+            ("account-switch", self._account_item),
             ("test-notification", self._test_item),
             ("settings", self._settings_item),
             ("sep-quit", None),

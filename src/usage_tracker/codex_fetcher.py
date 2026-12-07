@@ -102,6 +102,14 @@ def parse_codex_rate_limits(data: dict) -> CodexUsage:
     )
 
 
+def parse_codex_account(payload: dict) -> str | None:
+    """account/read 응답에서 이메일. API 키 로그인처럼 이메일이 없으면 None."""
+    result = payload.get("result") if isinstance(payload, dict) else None
+    account = result.get("account") if isinstance(result, dict) else None
+    email = account.get("email") if isinstance(account, dict) else None
+    return email.strip() if isinstance(email, str) and email.strip() else None
+
+
 def find_codex_executable() -> str | None:
     found = shutil.which("codex")
     if found:
@@ -278,6 +286,14 @@ class CodexFetcher:
     def __init__(self, timeout: float = 15.0) -> None:
         self._timeout = timeout
 
+    def _read_account(self, proc: subprocess.Popen) -> str | None:
+        """계정은 부가 정보라 실패해도 사용량 조회 결과는 그대로 쓴다."""
+        try:
+            _send(proc, {"jsonrpc": "2.0", "id": 3, "method": "account/read", "params": {}})
+            return parse_codex_account(_read_json_response(proc, request_id=3, timeout=min(self._timeout, 5.0)))
+        except Exception:  # noqa: BLE001
+            return None
+
     def fetch(self) -> CodexUsage:
         now = datetime.now(timezone.utc)
         executable = resolve_codex_executable()
@@ -319,7 +335,9 @@ class CodexFetcher:
             result = payload.get("result")
             if not isinstance(result, dict):
                 return _error(now, "Codex 응답 형식을 읽을 수 없음")
-            return parse_codex_rate_limits(result)
+            usage = parse_codex_rate_limits(result)
+            usage.account = self._read_account(proc)
+            return usage
         except (FileNotFoundError, PermissionError):
             clear_codex_executable_cache()
             return _error(now, "codex CLI가 설치되지 않았습니다")

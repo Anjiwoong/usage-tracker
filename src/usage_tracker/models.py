@@ -70,6 +70,7 @@ class CodexUsage:
     fetched_at: datetime
     plan_type: str | None = None
     error: str | None = None
+    account: str | None = None  # 로그인한 계정(이메일). 카드에 표시만 한다
     five_hour_resets_at: datetime | None = None
     seven_day_resets_at: datetime | None = None
 
@@ -83,6 +84,7 @@ class ClaudeUsage:
     fetched_at: datetime
     plan_type: str | None = None
     error: str | None = None
+    account: str | None = None  # 로그인한 계정(이메일). 카드에 표시만 한다
     five_hour_resets_at: datetime | None = None
     seven_day_resets_at: datetime | None = None
     rate_limited: bool = False  # 429 응답
@@ -100,6 +102,7 @@ class AntigravityUsage:
     fetched_at: datetime
     plan_type: str | None = None
     error: str | None = None
+    account: str | None = None  # 로그인한 계정(이메일). 카드에 표시만 한다
     five_hour_resets_at: datetime | None = None
     seven_day_resets_at: datetime | None = None
 
