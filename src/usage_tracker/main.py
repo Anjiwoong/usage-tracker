@@ -8,14 +8,6 @@ import rumps
 from Foundation import NSObject
 from PyObjCTools import AppHelper
 
-from usage_tracker.account_switch import (
-    ANTIGRAVITY as LOGIN_ANTIGRAVITY,
-    LOGIN_PROVIDERS,
-    PROVIDERS as LOGIN_PROVIDER_KEYS,
-    AccountWatcher,
-    current_account,
-    open_login_terminal,
-)
 from usage_tracker.alerts import Alert, AlertService
 from usage_tracker.antigravity_fetcher import AntigravityFetcher
 from usage_tracker.claude_fetcher import ClaudeFetcher
@@ -26,6 +18,9 @@ from usage_tracker.menu_views import footer_view, note_view, service_card_view, 
 from usage_tracker.menubar_display import apply_menubar_display
 from usage_tracker.models import ANTIGRAVITY_SERVICES, SERVICE_NAMES, SERVICES, Usage, display_percent
 from usage_tracker.notifier import Notifier
+from usage_tracker.native_panel import load_native_panel, service_icon_png
+from usage_tracker.panel import PanelActions, PanelCard, PanelController, PanelData
+from usage_tracker.panel_payload import MenubarChoice, build_payload
 from usage_tracker.preferences import load_preferences, save_preferences
 from usage_tracker.popover import (
     CardNote,
@@ -52,9 +47,6 @@ REFRESHING_TITLE = "새로고침 중…"
 TEST_NOTIFICATION_TITLE = "알림 테스트"
 SETTINGS_TITLE = "설정 안내…"
 MENUBAR_SELECT_TITLE = "메뉴바에 표시"
-ACCOUNT_SWITCH_TITLE = "계정 전환"
-ACCOUNT_WATCH_SECONDS = 5  # 터미널을 띄운 뒤 로그인이 바뀌었는지 보는 간격
-ACCOUNT_WATCH_CHECKS = 120  # 10분 동안 지켜본다
 QUIT_TITLE = "종료"
 WAKE_REFRESH_DELAY_SECONDS = 5  # 잠자기 직후엔 네트워크가 아직 없어 실패하기 쉽다
 
@@ -151,19 +143,9 @@ class UsageTrackerApp(rumps.App):
             self._menubar_choices[service] = choice
             self._menubar_item[service] = choice
         self._sync_menubar_choices()
-        self._account_item = rumps.MenuItem(ACCOUNT_SWITCH_TITLE)
-        self._account_choices: dict[str, rumps.MenuItem] = {}
-        for provider in LOGIN_PROVIDER_KEYS:
-            choice = rumps.MenuItem(f"{LOGIN_PROVIDERS[provider].name} 로그인…", callback=self.switch_account)
-            choice.provider = provider
-            self._account_choices[provider] = choice
-            self._account_item[provider] = choice
-        self._account_watchers: dict[str, AccountWatcher] = {}
-        self._sync_account_choices()
         for item, symbol in (
             (self._refresh_item, "arrow.clockwise"),
             (self._menubar_item, "menubar.rectangle"),
-            (self._account_item, "person.crop.circle"),
             (self._test_item, "bell"),
             (self._settings_item, "gearshape"),
             (self._quit_item, "power"),
@@ -182,6 +164,7 @@ class UsageTrackerApp(rumps.App):
         self._menu_tracker = _MenuTracker.alloc().initWithApp_(self)  # NSMenu delegate는 약한 참조라 보관
         self.menu._menu.setDelegate_(self._menu_tracker)
 
+        self._panel: PanelController | None = None
         self.timer = rumps.Timer(self._on_timer, self.config.poll_interval_seconds)
         self._render()
         rumps.events.before_start.register(self._on_start)
@@ -190,8 +173,121 @@ class UsageTrackerApp(rumps.App):
     # ------------------------------------------------------------ 갱신 흐름
 
     def _on_start(self) -> None:
+        self._attach_panel()
         self.timer.start()
         self._request_refresh()
+
+    def _attach_panel(self) -> None:
+        """왼쪽 클릭은 팝오버 패널, 오른쪽 클릭은 기존 메뉴. 실패하면 기존 메뉴만 쓴다."""
+        try:
+            native = load_native_panel(self._on_panel_action)
+            panel = PanelController(
+                self._panel_content,
+                self._fallback_menu,
+                native=native,
+                native_payload=self._panel_payload if native is not None else None,
+            )
+            panel.attach(self._nsapp.nsstatusitem)
+            self._panel = panel
+        except Exception as exc:  # noqa: BLE001
+            print(f"[usage-tracker] 패널을 만들지 못해 기본 메뉴 사용: {exc!r}", file=sys.stderr)
+            self._panel = None
+
+    def _fallback_menu(self):
+        self._render_menu(utcnow(), self.refreshing)
+        return self.menu._menu
+
+    # ------------------------------------------------------------ 패널
+
+    def _panel_content(self) -> tuple[PanelData, PanelActions]:
+        now = utcnow()
+        refreshing = self.refreshing
+        stale_after = self.state.stale_after
+        states, hid_unavailable = menu_states(self.state)
+        cards, broken = [], []
+        for state in states:
+            try:
+                card = build_service_card(state, now, self.thresholds, stale_after)
+            except Exception as exc:  # noqa: BLE001 — 한 서비스만 '표시 오류'로
+                print(f"[usage-tracker] {state.service} 카드 생성 실패: {exc!r}", file=sys.stderr)
+                broken.append(SERVICE_NAMES[state.service])
+                continue
+            cards.append(
+                PanelCard(
+                    card=card,
+                    menubar_on=self.preferences.menubar_visible(state.service),
+                    can_toggle=self._can_hide(state.service) or not self.preferences.menubar_visible(state.service),
+                )
+            )
+        notes = []
+        if hid_unavailable:
+            notes.append(CardNote("info", UNAVAILABLE_NOTE))
+        if self.notifier.last_error:
+            notes.append(CardNote("error", "알림 사용 불가 — README의 알림 설정 참고"))
+        data = PanelData(
+            subtitle=footer_text(self.state, now, self.config.poll_interval_seconds, refreshing),
+            refreshing=refreshing,
+            cards=tuple(cards),
+            notes=tuple(notes),
+            broken=tuple(broken),
+        )
+        actions = PanelActions(
+            refresh=lambda: self.refresh_now(None),
+            toggle_menubar=self.set_menubar_toggle,
+            more_items=self._panel_more_items,
+        )
+        return data, actions
+
+    def _panel_payload(self) -> dict:
+        data, _ = self._panel_content()
+        choices = [
+            MenubarChoice(
+                service=service,
+                name=SERVICE_NAMES[service],
+                on=self.preferences.menubar_visible(service),
+                can_toggle=self._can_hide(service) or not self.preferences.menubar_visible(service),
+                unavailable=is_unavailable(self.state.get(service)),
+            )
+            for service in SERVICES
+        ]
+        return build_payload(data, icon=service_icon_png, menubar_choices=choices, info=self._settings_info())
+
+    def _settings_info(self) -> list[str]:
+        config = self.config
+        lines = [
+            f"자동 갱신: Codex {config.poll_interval_seconds}초 · Claude {config.claude_poll_interval_seconds}초 · "
+            f"Antigravity {config.antigravity_poll_interval_seconds}초",
+            f"알림 기준: 경고 {self.thresholds.warn}% · 위험 {self.thresholds.critical}%",
+            ".env의 POLL_INTERVAL_SECONDS, ALERT_THRESHOLD_WARN, ALERT_THRESHOLD_CRITICAL로 바꿀 수 있어요(재시작 필요).",
+        ]
+        lines += [f"설정 경고: {w}" for w in config.warnings]
+        return lines
+
+    def _on_panel_action(self, action: dict) -> None:
+        kind = action.get("type")
+        if kind == "refresh":
+            self.refresh_now(None)
+        elif kind == "toggleMenubar" and action.get("service") in SERVICES:
+            self.set_menubar_toggle(action["service"])
+        elif kind == "testNotification":
+            self.send_test_notification(None)
+        elif kind == "quit":
+            self.quit_app(None)
+        elif kind == "close" and self._panel is not None:
+            self._panel.close()
+
+    def _panel_more_items(self):
+        return [
+            (TEST_NOTIFICATION_TITLE, lambda: self.send_test_notification(None), ""),
+            (SETTINGS_TITLE, self._panel_settings, ","),
+            ("-", None, ""),
+            (QUIT_TITLE, lambda: self.quit_app(None), "q"),
+        ]
+
+    def _panel_settings(self) -> None:
+        if self._panel is not None:
+            self._panel.close()
+        self.show_settings_help(None)
 
     def _on_wake(self) -> None:
         try:
@@ -233,7 +329,9 @@ class UsageTrackerApp(rumps.App):
             choice.set_callback(self.toggle_menubar_service if self._can_hide(service) else None)
 
     def toggle_menubar_service(self, sender) -> None:
-        service = sender.service
+        self.set_menubar_toggle(sender.service)
+
+    def set_menubar_toggle(self, service: str) -> None:
         visible = not self.preferences.menubar_visible(service)
         if not visible and not self._can_hide(service):
             return  # 마지막 하나는 끄지 않는다(메뉴바에 아무것도 없으면 상태를 볼 수 없다)
@@ -241,54 +339,6 @@ class UsageTrackerApp(rumps.App):
         save_preferences(self.preferences)
         self._sync_menubar_choices()
         self._render()
-
-    # ------------------------------------------------------------ 계정 전환
-
-    def _sync_account_choices(self) -> None:
-        agy_missing = all(is_unavailable(self.state.get(s)) for s in ANTIGRAVITY_SERVICES)
-        choice = self._account_choices[LOGIN_ANTIGRAVITY]
-        name = LOGIN_PROVIDERS[LOGIN_ANTIGRAVITY].name
-        choice.title = f"{name} 로그인… (설치 안 됨)" if agy_missing else f"{name} 로그인…"
-        choice.set_callback(None if agy_missing else self.switch_account)
-
-    def switch_account(self, sender) -> None:
-        provider = sender.provider
-        error = open_login_terminal(provider, current=self._shown_account(provider) or current_account(provider))
-        if error is not None:
-            rumps.alert(f"{LOGIN_PROVIDERS[provider].name} 계정 전환", error)
-            return
-        self._account_watchers[provider] = AccountWatcher(provider, checks=ACCOUNT_WATCH_CHECKS)
-        self._schedule_account_watch(provider)
-
-    def _shown_account(self, provider: str) -> str | None:
-        """카드에 보이고 있는 계정(Codex는 이것으로만 알 수 있다)."""
-        services = ANTIGRAVITY_SERVICES if provider == LOGIN_ANTIGRAVITY else (provider,)
-        for service in services:
-            usage = self.state.get(service).last_good
-            if usage is not None and usage.account:
-                return usage.account
-        return None
-
-    def _schedule_account_watch(self, provider: str) -> None:
-        try:
-            self._call_later(ACCOUNT_WATCH_SECONDS, lambda: self._watch_account(provider))
-        except Exception:  # noqa: BLE001 — 못 지켜보면 다음 자동 갱신 때 반영된다
-            self._account_watchers.pop(provider, None)
-
-    def _watch_account(self, provider: str) -> None:
-        watcher = self._account_watchers.get(provider)
-        if watcher is None:
-            return
-        try:
-            outcome = watcher.check()
-        except Exception:  # noqa: BLE001
-            outcome = False
-        if outcome is None:
-            self._schedule_account_watch(provider)
-            return
-        self._account_watchers.pop(provider, None)
-        if outcome:
-            self.refresh_now(None)
 
     def _request_refresh(self) -> None:
         # 진행 중이면 새로 시작하지 않는다. 화면은 매번 다시 그려 카운트다운을 현재 시각에 맞춘다.
@@ -341,6 +391,11 @@ class UsageTrackerApp(rumps.App):
             menubar_entries(self.state, now, self.thresholds, visible),
             menubar_tooltip(self.state, now, refreshing, visible),
         )
+        if self._panel is not None:
+            try:
+                self._panel.refresh()
+            except Exception as exc:  # noqa: BLE001
+                print(f"[usage-tracker] 패널 갱신 실패: {exc!r}", file=sys.stderr)
         if self._menu_open:
             self._menu_pending = True  # 닫힐 때 반영
             if not refreshing and self._refresh_item.title != REFRESH_TITLE:
@@ -370,11 +425,9 @@ class UsageTrackerApp(rumps.App):
 
         self._update_refresh_item(refreshing)
         self._sync_menubar_choices()
-        self._sync_account_choices()
         items += [
             ("refresh", self._refresh_item),
             ("menubar-select", self._menubar_item),
-            ("account-switch", self._account_item),
             ("test-notification", self._test_item),
             ("settings", self._settings_item),
             ("sep-quit", None),

@@ -11,13 +11,15 @@ cd usage-tracker
 python3.12 -m venv .venv
 source .venv/bin/activate
 pip install -e ".[dev]"
+# 클릭 패널(SwiftUI). Xcode 또는 Command Line Tools 필요. 건너뛰면 기본 패널로 동작
+./scripts/build-panel.sh
 # macOS 알림용(한 번만, 이미 있으면 건너뜀)
 /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' .venv/bin/Info.plist >/dev/null 2>&1 \
   || /usr/libexec/PlistBuddy -c 'Add :CFBundleIdentifier string "com.usage-tracker.menubar"' .venv/bin/Info.plist
 usage-tracker
 ```
 
-실행되면 **메뉴바 오른쪽**에 Claude → Codex → Antigravity 순서로 아이콘과 사용률이 나타납니다. 메뉴바에 보일 서비스는 메뉴의 **메뉴바에 표시**에서 고를 수 있습니다.
+실행되면 **메뉴바 오른쪽**에 Claude → Codex → Antigravity 순서로 아이콘과 사용률이 나타납니다. 아이콘을 누르면 사용량 패널이 열리고, 메뉴바에 보일 서비스는 패널의 **설정**에서 고를 수 있습니다.
 
 ---
 
@@ -85,11 +87,10 @@ agy usage      # 앱이 읽는 값과 같은 내용
 ### 메뉴바
 
 ```
-[Claude] 24%  [Codex] 52%  [Antigravity] G 30%  [Antigravity] CG 7%
+[Claude] 24%  [Codex] 52%  [Antigravity] 30%  [Antigravity] 7%
 ```
 
 - **메뉴바에 표시**(클릭 메뉴) 하위 메뉴에서 서비스별로 메뉴바 표시를 켜고 끕니다. 바로 적용되고 `~/Library/Application Support/usage-tracker/preferences.json`에 저장되어 다음 실행에도 유지됩니다. 메뉴바에서 숨겨도 클릭 메뉴의 카드·알림은 그대로입니다. 마지막 하나는 끌 수 없습니다(회색으로 표시).
-- **계정 전환** 하위 메뉴에서 서비스를 고르면 터미널이 열리고 그 CLI의 공식 로그인 명령이 실행됩니다(Claude `claude auth login`, Codex `codex login`, Antigravity는 `agy` 안에서 `/logout` → `/login`). 앱은 인증 정보를 직접 바꾸지 않습니다. 터미널을 띄운 뒤 10분 동안 로그인이 바뀌는지 보고, 바뀌면 바로 새로고침합니다.
 
 - 숫자는 **5시간 한도 사용률**입니다. 주간 한도는 메뉴 카드에서 보고, 주간이 5시간보다 먼저 찰 것 같으면 메뉴에 경고 줄이 나옵니다. 주간 한도가 소진되면 메뉴바도 `⛔`로 바뀝니다.
 - 평소에는 기본 글자색, **경고 임계값 이상은 주황**, **위험 임계값 이상은 빨강**.
@@ -98,15 +99,18 @@ agy usage      # 앱이 읽는 값과 같은 내용
 - `⛔1:20` / `⛔35m` = 한도 소진, **다시 쓸 수 있을 때까지** 남은 시간(5시간·주간이 모두 소진이면 더 늦은 리셋 기준, 리셋 시각을 모르는 소진 한도가 있으면 시간 대신 그 한도의 퍼센트). 5시간 한도의 리셋 시각이 지나면 새 값을 받기 전까지 `—`로 표시합니다.
 - 마우스를 올리면(툴팁) 메뉴바에 보이는 서비스의 요금제와 5시간/주간 사용·남은 비율과 상태를 문장으로 보여줍니다.
 
-### 클릭 메뉴
+### 클릭 패널
 
-서비스마다 카드 하나로 보여줍니다(라이트·다크 모드 자동).
+메뉴바 아이콘을 **왼쪽 클릭**하면 패널이 열립니다(SwiftUI, 라이트·다크 모드 자동). **오른쪽 클릭**(또는 ⌃클릭)은 예전 기본 메뉴입니다.
 
-- **머리줄**: 서비스 아이콘·이름·요금제(예: Claude Max 5x, Codex Pro). 문제가 있으면 오른쪽에 `조회 중` / `갱신 실패` / `오래됨` / `조회 실패` 배지.
-- **계정**: 머리줄 아래에 로그인한 계정(이메일)을 보여줍니다. Claude는 `~/.claude.json`(또는 `$CLAUDE_CONFIG_DIR/.claude.json`)의 `oauthAccount.emailAddress`, Codex는 app-server의 `account/read`, Antigravity는 `~/.gemini/google_accounts.json`의 `active`에서 읽습니다. 읽지 못하면 이 줄은 나오지 않습니다.
-- **5시간 / 주간**: 오른쪽에 `NN% 사용`, 그 아래 둥근 진행 막대(경고 이상 주황, 위험 이상 빨강), 맨 아래 `리셋까지 남은 시간 · 리셋 시각`과 `NN% 남음`.
-- **안내 줄**: 한도 소진·주간 한도 먼저 소진 경고, 오류 내용, 마지막 정상 조회 시각.
-- 맨 아래: 마지막 확인 시각, **지금 새로고침**(⌘R), **메뉴바에 표시**, **알림 테스트**, **설정 안내…**(⌘,), **종료**(⌘Q).
+- **머리줄**: **새로고침**(⌘R, 조회 중엔 아이콘이 돎), **설정**(⌘,). 마지막 확인 시각과 자동 갱신 주기는 아래 바닥줄에 있습니다.
+- **요약**: 지금 가장 급한 한도 한 줄. 소진된 한도가 있으면 빨강, 경고 이상이면 주황, 모두 여유 있으면 초록.
+- **카드**: 서비스 이름 아래에 로그인 계정을, 그 아래 5시간·주간 사용률을 막대로 나란히 보여줍니다(여유 있으면 강조색, 경고 이상 주황, 위험 이상 빨강). Antigravity는 Gemini·Claude·GPT 두 그룹을 카드 하나에 담습니다. 문제가 있으면 `조회 중` / `갱신 실패` / `오래됨` / `조회 실패` 배지가 붙습니다.
+- **카드를 누르면 펼쳐집니다**: 정확한 리셋 시각과 메뉴바 표시 스위치가 나옵니다. 펼친 상태는 기억합니다.
+- **계정**: 보여 주기만 하고 바꾸지 않습니다. 계정을 바꾸려면 각 CLI에서 직접 로그인하세요(위 서비스별 설명). 계정 이메일은 Claude `~/.claude.json`의 `oauthAccount.emailAddress`, Codex app-server의 `account/read`, Antigravity `~/.gemini/google_accounts.json`의 `active`에서 읽습니다.
+- **설정 화면**: 메뉴바에 보일 서비스, 테스트 알림, 갱신 주기·알림 기준.
+- 패널을 열 때 막대가 차오르고, 값이 바뀌면 숫자가 부드럽게 바뀝니다.
+- `scripts/build-panel.sh`로 빌드한 `libUsagePanel.dylib`이 없거나 읽지 못하면 PyObjC로 그린 기본 패널을 씁니다(`USAGE_TRACKER_NATIVE_PANEL=0`으로 일부러 끌 수도 있음).
 
 - 리셋까지 남은 시간은 메뉴를 다시 그릴 때마다 **현재 시각 기준**으로 계산합니다.
 - 한도를 다 쓰면 `주간 한도 소진 · N 후 다시 사용 가능`처럼 강조합니다. 둘 다 소진이면 `5시간·주간 한도 소진`과 더 늦은 리셋까지 남은 시간을, 시각을 모르면 `재사용 시각 알 수 없음`을 보여줍니다. 또 주간 사용률이 5시간보다 높고 경고 임계값을 넘으면 `주간 한도가 먼저 소진될 수 있습니다`를 표시합니다.

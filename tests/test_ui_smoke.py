@@ -327,7 +327,7 @@ def test_refresh_now_forces_antigravity_rerun(monkeypatch):
     assert len(allowed) == 2
 
 
-def test_menubar_title_tags_antigravity_groups():
+def test_menubar_title_shows_antigravity_groups_without_tags():
     from tests.helpers import antigravity
     from usage_tracker.menubar_display import EMPTY_TITLE, build_menubar_attributed_title
 
@@ -336,7 +336,8 @@ def test_menubar_title_tags_antigravity_groups():
     store.update("antigravity_3p", antigravity(7, 1))
     entries = menubar_entries(store, NOW, T, ("antigravity_gemini", "antigravity_3p"))
     text = str(build_menubar_attributed_title(entries).string())
-    assert " G 30%" in text and " CG 7%" in text
+    assert " 30%" in text and " 7%" in text
+    assert " G " not in text and " CG " not in text
     assert str(build_menubar_attributed_title([]).string()) == EMPTY_TITLE
 
 
@@ -417,30 +418,3 @@ def test_last_visible_check_uses_what_menubar_actually_shows(monkeypatch):
     app.toggle_menubar_service(claude_choice)
     assert app.title == "Cl 24%"
     assert app._menubar_choices["antigravity_gemini"].callback is not None  # 안 보이는 쪽은 끌 수 있다
-
-
-def test_account_switch_submenu_opens_login_and_refreshes_on_change(monkeypatch):
-    app_main, app = make_app(monkeypatch)
-    assert app_main.ACCOUNT_SWITCH_TITLE in native_titles(app)
-    assert list(app._account_choices) == ["claude", "codex", "antigravity"]
-
-    opened, scheduled, refreshed = [], [], []
-    monkeypatch.setattr(app_main, "open_login_terminal", lambda provider, current=None: opened.append(provider))
-    monkeypatch.setattr(app_main, "current_account", lambda provider: None)
-    accounts = {"codex": "old"}
-    monkeypatch.setattr(
-        app_main, "AccountWatcher",
-        lambda provider, checks: __import__("usage_tracker.account_switch", fromlist=["x"]).AccountWatcher(
-            provider, checks=checks, marker=lambda p: accounts[p]
-        ),
-    )
-    app._call_later = lambda delay, fn: scheduled.append(fn)
-    monkeypatch.setattr(app, "refresh_now", lambda sender: refreshed.append(sender))
-
-    app.switch_account(app._account_choices["codex"])
-    assert opened == ["codex"] and len(scheduled) == 1
-    scheduled.pop()()  # 아직 그대로 → 다시 예약
-    assert len(scheduled) == 1 and refreshed == []
-    accounts["codex"] = "new"
-    scheduled.pop()()
-    assert refreshed == [None] and scheduled == []

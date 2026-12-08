@@ -64,8 +64,6 @@ def build_menubar_attributed_title(entries: list[MenubarEntry]) -> NSMutableAttr
         if index > 0:
             append_text("  ")
         result.appendAttributedString_(_icon_attachment(entry.service))
-        if entry.tag:
-            append_text(f" {entry.tag}", NSColor.secondaryLabelColor())
         append_text(f" {entry.text}", _entry_color(entry))
     if not entries:
         append_text(EMPTY_TITLE, NSColor.labelColor())

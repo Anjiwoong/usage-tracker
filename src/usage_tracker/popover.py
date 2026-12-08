@@ -14,7 +14,6 @@ from usage_tracker.models import (
     ANTIGRAVITY_SERVICES,
     SERVICE_NAMES,
     SERVICE_SHORT_NAMES,
-    SERVICE_TAGS,
     SEVEN_DAY,
     ClaudeUsage,
     CodexUsage,
@@ -459,11 +458,6 @@ class MenubarEntry:
     text: str
     level: StatusLevel | None
     dimmed: bool
-
-    @property
-    def tag(self) -> str | None:
-        """같은 아이콘을 쓰는 서비스(Antigravity의 두 그룹)를 구분하는 짧은 표시."""
-        return SERVICE_TAGS.get(self.service)
 
 
 def menubar_entry(state: ServiceState, now: datetime, thresholds: Thresholds, stale_after: timedelta) -> MenubarEntry:

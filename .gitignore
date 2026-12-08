@@ -9,3 +9,8 @@ dist/
 *.egg-info/
 .DS_Store
 .worktrees/
+
+# SwiftUI 패널 빌드 결과
+native/UsagePanel/.build/
+native/UsagePanel/.swiftpm/
+src/usage_tracker/native/
