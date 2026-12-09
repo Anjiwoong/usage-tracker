@@ -592,6 +592,7 @@ class PanelController:
         self._actions: PanelActions | None = None
         self._button = None
         self._click = _Target.alloc().initWithCallback_(self.clicked)
+        self._outside_monitor = None
 
     @property
     def native_active(self) -> bool:
@@ -640,7 +641,33 @@ class PanelController:
             self._native.will_show()
         NSApp().activateIgnoringOtherApps_(True)
         self._popover.showRelativeToRect_ofView_preferredEdge_(self._button.bounds(), self._button, NSMinYEdge)
+        self._button.highlight_(True)
+        self._watch_outside_clicks()
         animate_bars(bars)
+
+    def _watch_outside_clicks(self) -> None:
+        """다른 앱·다른 메뉴바 아이콘을 누르면 닫는다.
+
+        메뉴바 전용(accessory) 앱은 다른 메뉴바 아이콘을 눌러도 비활성화되지 않아서
+        Transient 팝오버가 그대로 남는 경우가 있다. 전역 마우스 모니터는 우리 앱 밖에서
+        일어난 클릭만 받으므로 패널 안·자기 아이콘 클릭에는 반응하지 않는다.
+        """
+        if self._outside_monitor is not None:
+            return
+        from AppKit import NSEvent, NSEventMaskLeftMouseDown, NSEventMaskOtherMouseDown, NSEventMaskRightMouseDown
+
+        mask = NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown | NSEventMaskOtherMouseDown
+        self._outside_monitor = NSEvent.addGlobalMonitorForEventsMatchingMask_handler_(
+            mask, lambda _event: self.close()
+        )
+
+    def _stop_watching_outside_clicks(self) -> None:
+        if self._outside_monitor is None:
+            return
+        from AppKit import NSEvent
+
+        NSEvent.removeMonitor_(self._outside_monitor)
+        self._outside_monitor = None
 
     def close(self) -> None:
         if self.shown:
@@ -669,6 +696,9 @@ class PanelController:
         return bars
 
     def _did_close(self) -> None:
+        self._stop_watching_outside_clicks()
+        if self._button is not None:
+            self._button.highlight_(False)
         if self._native is not None:
             try:
                 self._native.did_close()
